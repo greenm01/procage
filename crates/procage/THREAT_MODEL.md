@@ -193,7 +193,14 @@ procage inside it for finer-grained policy.
   belongs to. On Linux a cage can report the system calls its seccomp
   filter refuses, exactly: the filter hands each to a supervisor in the
   calling process, which answers it with `EPERM` (R-32 covers the
-  listener). Landlock denials (files, network, signals) are not reported.
+  listener). With file reporting the supervisor also looks at every call
+  that opens or executes a file or changes a name, and works out from the
+  path whether the policy allows it; the kernel then decides alone, so a
+  path changed in between makes the report wrong and nothing else. Landlock's
+  network and signal denials are not reported.
+- **A caller's path decider** (Linux). Its yes widens a running child by one
+  open file: what it allows, the run reads or writes. procage does not judge
+  the answer; R-46 covers how it is carried out.
 
 ## Non-goals
 
@@ -274,6 +281,7 @@ why the numbering has gaps.
 | R-43 | Leftovers that harm the caller | The child nests directories in its private temporary directory so deep, or closes them, that removing them overflows the caller's stack, takes minutes or fails. The removal uses constant stack and descriptors, follows no link, opens what was closed, and works on the caller's thread for at most a second. | macOS, Linux | mitigate | mitigated | tests/escape_macos.rs::r43_what_a_run_leaves_behind_is_removed, tests/escape_linux.rs::r43_what_a_run_leaves_behind_is_removed | — |
 | R-44 | A listener beyond loopback | With loopback access the child listens on every address of the machine, and other machines connect to it. On Linux the run's supervisor binds loopback addresses only. On macOS Seatbelt's `localhost` is every address of the machine and nothing is checked when a connection is accepted, so `net-loopback` is an approximation, refused until accepted by name (the `build` preset accepts it). | macOS, Linux | mitigate | partial | tests/escape_macos.rs::r44_a_listener_beyond_loopback_needs_consent, tests/escape_linux.rs::r44_a_listener_stays_on_loopback | — |
 | R-45 | Metadata of files outside the writable trees | Landlock has no right for a change of a file's mode, owner, times or extended attributes, so the child could open the user's files to everyone, close them, or make a build tool take them for new. On macOS the profile denies it. On Linux tier T1 every mount but the writable trees is read-only. | macOS, Linux | mitigate | partial | tests/escape_macos.rs::r45_metadata_outside_the_writable_trees_stays, tests/escape_linux.rs::r45_metadata_outside_the_writable_trees_stays | — |
+| R-46 | An approved open that reaches another file | With a path decider on Linux, the child changes the name while the caller decides, or uses a yes for a neighbour. The run's supervisor reads the path once, holds the file it names and asks about that file's real path; on a yes it opens the held object itself, a file to write only where the real path still names it, following no link, and hands the descriptor over. A directory is opened through the child's own mounts, so what lies below stays decided by the policy. What a hide or protect rule, a hard-deny class or the raw layer denies is never asked about, nor are execution, changes of names and files with a second name. Without a supervisor the cage is refused. | Linux | mitigate | mitigated | tests/escape_linux.rs::r46_an_approved_open_reaches_only_its_file | — |
 
 ### Harness responsibilities
 

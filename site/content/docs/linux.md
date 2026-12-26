@@ -34,7 +34,7 @@ A `Cage` lowers the policy for the tier and the kernel's Landlock ABI; a constru
 9. seccomp;
 10. a check that seccomp and `no_new_privs` hold.
 
-If any step fails, the target never runs and `SpawnError::Apply` names the step. The child holds no capabilities, not even in its bounding set.
+If any step fails, the target never runs and `SpawnError::Apply` names the step. The child holds no capabilities. On tier T1 its bounding set is empty too; on tier T2 it stays as it was, and `no_new_privs` keeps every program from gaining a capability.
 
 Each spawn forks on a thread of the run's own, started by the calling thread, so a run outlives the thread that started it (a pool worker, tokio's blocking threads) and still dies with the process. The child inherits the calling thread's seccomp filters, Landlock domain, credentials and namespaces.
 
@@ -256,10 +256,11 @@ While the limit is set, `clone3` fails with `ENOSYS` even with the `namespaces` 
 | `with_runtime_dir(path)` | One more runtime directory for the socket classes (`procage::linux::CageOptionsExt`) |
 | `with_cgroup(path)` | The directory for the runs' cgroups, for a [memory limit for the run](#memory-limit-for-the-run) (`procage::linux::CageOptionsExt`) |
 | `with_walk_limit(usize)` | Entries one spawn may visit looking for class paths under writable trees, and as many again looking up globs |
-| `with_violations()` | [Violation reports](@/docs/violations.md) |
+| `with_violations()`, `with_file_violations()` | [Violation reports](@/docs/violations.md): refused system calls, or files too |
+| `with_path_decider(decider)` | Your code decides [each open the policy does not grant](@/docs/violations.md#deciding-an-open), while the program waits |
 | `with_link_audit(LinkAudit)`, `with_link_exemption(path)`, `with_handoff_audit()` | [Audits](@/docs/audits.md) |
 | `with_policy_in_receipt()` | The policy in each [receipt](@/docs/receipts.md) |
 
 ## Violation reports
 
-With `CageOptions::with_violations`, every system call the seccomp filter refuses is reported exactly, on both tiers and without privileges; Landlock's file, network and signal denials are not. See [Violations](@/docs/violations.md#how-it-works-on-linux).
+With `CageOptions::with_violations`, every system call the seccomp filter refuses is reported exactly, on both tiers and without privileges. `with_file_violations` adds the files a run was refused, where your process may supervise its children; Landlock's network and signal denials are not reported. See [Violations](@/docs/violations.md#how-it-works-on-linux).

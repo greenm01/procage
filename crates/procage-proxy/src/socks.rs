@@ -38,13 +38,13 @@ pub(crate) fn handshake(shared: &Shared, client: &mut Client) -> Option<(TcpStre
         Target::Ended => return None,
     };
     let refuse = |client: &mut Client, raw: &[u8], code: u8, reason: Reason| {
-        reply(client, code);
         shared.refuse(Refusal {
             host: shown(raw),
             port,
             protocol: Protocol::Socks5,
             reason,
         });
+        reply(client, code);
     };
     if command != 1 {
         refuse(

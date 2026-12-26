@@ -186,13 +186,14 @@ fn refuse(shared: &Shared, client: &mut Client, host: &[u8], port: u16, reason: 
         Reason::Unresolved | Reason::Unreachable(_) => 502,
         _ => 403,
     };
-    answer(client, status, &reason.to_string());
+    let text = reason.to_string();
     shared.refuse(Refusal {
         host: shown(host),
         port,
         protocol: Protocol::Http,
         reason,
     });
+    answer(client, status, &text);
     client.finish();
 }
 

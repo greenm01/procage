@@ -5,8 +5,8 @@
 //! diagnostic: it shows what was refused so a harness can explain the
 //! failure or ask for a grant. Enforcement never depends on it, and an empty
 //! record never proves that nothing was denied: Linux reports refused system
-//! calls only, and macOS drops some reports (see
-//! [`Coverage::Observed`]).
+//! calls, and files only with `CageOptions::with_file_violations`; macOS
+//! drops some reports (see [`Coverage::Observed`]).
 
 // The log parser serves the macOS monitor; Linux keeps it compiled and
 // tested.
@@ -90,7 +90,9 @@ impl ViolationKind {
             | "sendmmsg" => ViolationKind::Connect,
             "kill" | "tkill" | "tgkill" | "pidfd_send_signal" | "rt_sigqueueinfo"
             | "rt_tgsigqueueinfo" => ViolationKind::Signal,
-            "truncate" | "ftruncate" | "open" | "openat" | "openat2" | "creat" => {
+            "truncate" | "ftruncate" | "open" | "openat" | "openat2" | "creat" | "mkdir"
+            | "mkdirat" | "mknod" | "mknodat" | "link" | "linkat" | "symlink" | "symlinkat"
+            | "rename" | "renameat" | "renameat2" | "rmdir" | "unlink" | "unlinkat" => {
                 ViolationKind::Write
             }
             _ => ViolationKind::Other,
@@ -296,6 +298,13 @@ pub enum Coverage {
     /// Every system call the seccomp filter refuses is reported, exactly;
     /// file, network and signal denials by Landlock are not (Linux).
     SystemCalls,
+    /// Refused system calls are reported, exactly, and refused opens,
+    /// executions and changes of names in the file system as procage worked
+    /// them out from the path when the call was made (Linux, with
+    /// `CageOptions::with_file_violations`). Not reported: files refused
+    /// below `/proc`, changes to a file's mode, owner or attributes, and
+    /// Landlock's network and signal denials.
+    SystemCallsAndFiles,
     /// Reporting could not start or stopped; the reason.
     Unavailable(String),
     /// This platform does not report denials.
@@ -310,6 +319,10 @@ impl fmt::Display for Coverage {
             Coverage::SystemCalls => {
                 f.write_str("refused system calls are reported; file and network denials are not")
             }
+            Coverage::SystemCallsAndFiles => f.write_str(
+                "refused system calls and file accesses are reported; network denials by \
+                 Landlock are not",
+            ),
             Coverage::Unavailable(reason) => write!(f, "reporting is unavailable: {reason}"),
             Coverage::NotObserved => f.write_str("this platform does not report denials"),
         }
@@ -496,7 +509,7 @@ impl Record {
     pub(crate) fn finish(&mut self) {
         if matches!(
             self.violations.coverage,
-            Coverage::Observed | Coverage::SystemCalls
+            Coverage::Observed | Coverage::SystemCalls | Coverage::SystemCallsAndFiles
         ) {
             self.violations.complete = true;
         }

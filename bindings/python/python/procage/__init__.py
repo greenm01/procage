@@ -51,6 +51,7 @@ from ._native import (
     Error,
     Flow,
     GrantError,
+    PathRequest,
     Policy,
     PolicyError,
     SpawnError,
@@ -70,6 +71,7 @@ __all__ = [
     "Error",
     "Flow",
     "GrantError",
+    "PathRequest",
     "Policy",
     "PolicyError",
     "Answer",
@@ -186,6 +188,9 @@ class Receipt(TypedDict, total=False):
     run's egress."""
     egress_decider_local: bool
     """True when it was offered local addresses (`decide_local=True`)."""
+    path_decider: bool
+    """True when `Cage(..., decide_path=...)` could open files the policy
+    does not grant."""
     violations: ReceiptViolations
     exit: ReceiptExit
     audit: dict[str, Any]
@@ -194,7 +199,7 @@ class Receipt(TypedDict, total=False):
 class Decider(TypedDict, total=False):
     """The rule that decides: `kind` is `rule` (with `rule`), `grant` (with
     `name`), `hard-deny` (with `class`), `base` (with `base`), `setting`
-    (with `name`), `layer`, `unhandled` or `default`."""
+    (with `name`), `layer` or `default`."""
 
     kind: str
     rule: dict[str, Any]
@@ -250,8 +255,13 @@ def _end_every_run() -> None:
         r.close()
 
 
-def _on_loop(decide: Any, timeout: float) -> Callable[[Flow], bool]:
-    """An `async def` decider as a plain one, run on the running loop."""
+def _on_loop(decide: Any, timeout: float) -> Any:
+    """`decide`, or an `async def` one as a plain one, run on the running loop."""
+    if not (
+        inspect.iscoroutinefunction(decide)
+        or inspect.iscoroutinefunction(getattr(decide, "__call__", None))
+    ):
+        return decide
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -260,8 +270,8 @@ def _on_loop(decide: Any, timeout: float) -> Callable[[Flow], bool]:
             "plain function"
         ) from None
 
-    def ask(flow: Flow) -> bool:
-        answer = asyncio.run_coroutine_threadsafe(decide(flow), loop)
+    def ask(question: Any) -> bool:
+        answer = asyncio.run_coroutine_threadsafe(decide(question), loop)
         try:
             return answer.result(timeout)
         except TimeoutError:
@@ -275,7 +285,8 @@ class Cage:
     """A prepared policy; spawn any number of runs from it, from any thread.
 
     `violations=True` records what the sandbox denied (`Run.violations`,
-    `Run.violation_stream`). `relax` names relaxations to fit a host that
+    `Run.violation_stream`); on Linux `file_violations=True` adds refused file
+    accesses, for some 5 µs on every open. `relax` names relaxations to fit a host that
     cannot enforce everything: `leave-out-protect`, `leave-out-hide`,
     `no-unix-sockets`, `signals-same-user`, `no-loopback`,
     `no-data-limit`, `no-run-memory-limit` or `waive:<class>`; the ones
@@ -307,6 +318,14 @@ class Cage:
     the event loop the cage was made on, which must stay free to run it: use
     `run_async`, not `run`.
 
+    `decide_path` answers, on Linux, for each open of a run that the policy
+    does not grant, while the open waits: called like `decide`, with a
+    `PathRequest` (`path`, `access`, `creates`, `run`), once per path and
+    access in a run. `True` in time gives the run the file. It is asked only
+    about ordinary files and directories to list that no rule or hard-deny
+    class denies. Where it cannot work (macOS, no seccomp listener) the
+    cage raises `UnsupportedError`.
+
     `walk_limit` is how many entries of the writable trees a run may visit
     to find the files it must protect (1,000,000). `link_exempt` lists trees
     whose protected files may have another name (a hard link), such as a
@@ -326,17 +345,17 @@ class Cage:
         policy_in_receipt: bool = False,
         cgroup: str | os.PathLike[str] | None = None,
         profile_cache: str | os.PathLike[str] | None = None,
+        file_violations: bool = False,
         decide: Callable[[Flow], bool | Awaitable[bool]] | None = None,
+        decide_path: Callable[[PathRequest], bool | Awaitable[bool]] | None = None,
         decide_timeout: float = 30.0,
         decide_local: bool = False,
         walk_limit: int | None = None,
         link_exempt: Sequence[StrPath] = (),
         output_limit: int = 64 << 20,
     ) -> None:
-        if inspect.iscoroutinefunction(decide) or inspect.iscoroutinefunction(
-            getattr(decide, "__call__", None)
-        ):
-            decide = _on_loop(decide, decide_timeout)
+        decide = _on_loop(decide, decide_timeout)
+        decide_path = _on_loop(decide_path, decide_timeout)
         self._native = _native.Cage(
             policy,
             violations=violations,
@@ -346,7 +365,9 @@ class Cage:
             policy_in_receipt=policy_in_receipt,
             cgroup=cgroup,
             profile_cache=profile_cache,
+            file_violations=file_violations,
             decide=decide,
+            decide_path=decide_path,
             decide_timeout=decide_timeout,
             decide_local=decide_local,
             walk_limit=walk_limit,
@@ -810,10 +831,10 @@ class Completed:
 def _prepare(
     policy: Policy | Cage, input: bytes | str | None, spawn: dict[str, Any]
 ) -> tuple[Cage, bytes | None]:
-    cage_options = {k: spawn.pop(k) for k in ("decide", "decide_timeout", "decide_local") if k in spawn}
+    cage_options = {k: spawn.pop(k) for k in ("decide", "decide_path", "decide_timeout", "decide_local") if k in spawn}
     if isinstance(policy, Cage):
         if cage_options:
-            raise TypeError("decide applies to a Policy; pass it to Cage() instead")
+            raise TypeError("a decider applies to a Policy; pass it to Cage() instead")
         cage = policy
     else:
         cage = Cage(policy, **cage_options)
@@ -877,7 +898,7 @@ def run(
     `subprocess.CalledProcessError` for a non-zero exit, `shell=True` runs
     one command line with `/bin/sh -c`. On a timeout the run is ended and
     `TimeoutExpired` (a `TimeoutError`) raised; its `result` holds the
-    output until then. `decide`, `decide_timeout` and `decide_local` go to
+    output until then. `decide`, `decide_path`, `decide_timeout` and `decide_local` go to
     `Cage` (with a policy); other keywords go to `Cage.spawn`."""
     cage, data = _prepare(policy, input, spawn)
     with cage.spawn(args, shell=shell, **spawn) as r:

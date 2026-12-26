@@ -20,7 +20,7 @@ function cageFor(workspace) {
       // where the tier cannot keep it beside a write rule.
       ? { acceptSpawnSnapshot: true, relax: ["waive:trust-handoff"] }
       : {};
-    cages.set(workspace, new Cage(policy, { violations: true, ...linux }));
+    cages.set(workspace, new Cage(policy, { fileViolations: true, ...linux }));
   }
   return cages.get(workspace);
 }

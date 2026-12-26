@@ -281,16 +281,22 @@ fn every_rule_kind_on_linux() {
 }
 
 #[test]
-fn exec_any_is_unhandled_on_linux() {
+fn exec_any_takes_a_readable_program_on_linux() {
     let mut p = kinds(T1);
     p.process.exec = procage_policy::Exec::Any;
-    let a = ask(
-        &explainer(&p, T1),
-        Op::Exec,
-        "/elsewhere/tool",
-        &context(T1),
+    p.fs.push(FsRule::new(Access::Read, FsTarget::Subpath(abs("/data"))));
+    let ex = explainer(&p, T1);
+    let a = ask(&ex, Op::Exec, "/data/x", &context(T1));
+    assert_eq!(
+        (a.decision, a.by),
+        (
+            Decision::Allowed,
+            Decider::Rule(FsRule::new(Access::Read, FsTarget::Subpath(abs("/data"))))
+        )
     );
-    assert_eq!((a.decision, a.by), (Decision::Allowed, Decider::Unhandled));
+    // The kernel opens a program for reading, which is handled.
+    let a = ask(&ex, Op::Exec, "/elsewhere/tool", &context(T1));
+    assert_eq!((a.decision, a.by), (Decision::Denied, Decider::Default));
 }
 
 fn every_preset(root: &AbsPath) -> Vec<Policy> {

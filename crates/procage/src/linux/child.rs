@@ -399,8 +399,10 @@ impl Child {
     /// The record is [`complete`](Violations::complete) once the child has
     /// exited and no process of the run is left; a descendant that outlives
     /// the child keeps it open until it exits or [`Child::kill`] ends
-    /// it. Its coverage is [`Coverage::SystemCalls`]: file, network and
-    /// signal denials by Landlock are not in it. Without
+    /// it. Its coverage is [`Coverage::SystemCalls`], where file, network and
+    /// signal denials by Landlock are not in it, or with
+    /// [`CageOptions::with_file_violations`](super::CageOptions::with_file_violations)
+    /// [`Coverage::SystemCallsAndFiles`]. Without
     /// [`CageOptions::with_violations`](super::CageOptions::with_violations)
     /// the coverage is [`Coverage::Off`].
     pub fn violations(&mut self) -> Violations {

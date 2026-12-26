@@ -10,6 +10,16 @@ All notable changes to procage are listed here. The format follows
 
 ### Added
 
+- **Refused files are reported on Linux** with `with_file_violations`
+  (`file_violations`, `fileViolations`; `procage run` has it on): path, rule
+  and process, on both tiers, without privileges. `suggest` works there too.
+  It costs some 5 µs for each file a run opens. Where the caller cannot
+  supervise its children, the record covers system calls only and says so.
+- **A path decider (Linux)**: `with_path_decider`, `decide_path`,
+  `decidePath`. Your code answers an open the policy does not grant while the
+  program waits; a yes hands that one file to the running command. What a rule
+  or a hard-deny class denies is never asked about.
+- `Explainer::decide`: an answer without its remedy, for many questions.
 - **Globs on Linux.** Every rule on a glob was refused there. Now a glob is
   looked up when a run starts, on both tiers: read, write and exec rules cover
   the files it matches then, and protect and hide rules what they match (on
@@ -112,6 +122,12 @@ All notable changes to procage are listed here. The format follows
 
 ### Fixed
 
+- Linux: `explain` said a file may be executed under `Exec::Any` that the
+  policy does not let the run read; the kernel refuses it. The read rule
+  decides now, and `Decider::Unhandled` is gone. Questions about
+  directories are answered for listing and for making a file in them.
+- A refusal of the egress proxy could be missing from a record that said it was
+  complete: the client got its answer first and could end the run.
 - `wait_timeout(Duration::MAX)` panicked, as did endless or undefined timeouts
   in Python and Node.js.
 - Python: `communicate` lost the output read before a `TimeoutError`;

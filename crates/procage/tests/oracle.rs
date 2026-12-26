@@ -220,6 +220,13 @@ enum Lane {
     Linux(procage::policy::Tier),
 }
 
+impl Lane {
+    /// Whether trees around a hidden path are granted entry by entry.
+    fn in_pieces(self) -> bool {
+        self == Lane::Linux(procage::policy::Tier::T2)
+    }
+}
+
 impl std::fmt::Display for Lane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -336,12 +343,19 @@ fn policies(lane: Lane, tree: &Tree) -> Vec<(String, Policy)> {
     out = out.into_iter().map(|(n, p)| (n, runnable(p))).collect();
     out.push(("rule kinds".into(), kinds(lane, tree)));
     // The two program-only settings: the test binary is the program, and
-    // nothing else executes.
-    for (n, exec) in [("never", Exec::Never), ("program", Exec::Program)] {
+    // nothing else executes. And any program, which still has to be read.
+    for (n, exec) in [
+        ("never", Exec::Never),
+        ("program", Exec::Program),
+        ("any", Exec::Any),
+    ] {
         let mut p = Policy::default();
         p.base = Base::System;
         p.process.exec = exec;
         p.process.fork = true;
+        if n == "any" {
+            p = runnable(p);
+        }
         out.push((format!("exec {n}"), p));
     }
     out
@@ -419,7 +433,6 @@ fn kind(answer: &Answer) -> &'static str {
         Decider::Default => "default",
         Decider::Layer => "layer",
         Decider::Setting(_) => "setting",
-        Decider::Unhandled => "unhandled",
         Decider::None => "none",
         _ => "unknown",
     }
@@ -579,12 +592,22 @@ fn explain_agrees_with_the_kernel() {
             for f in &system {
                 questions.push((Op::Read, f.clone()));
             }
+            // Listing a directory is a right of its own on Linux.
+            let dirs: BTreeSet<&Path> = tree.files.iter().filter_map(|f| f.parent()).collect();
+            for d in dirs {
+                questions.push((Op::Read, d.to_path_buf()));
+            }
             questions.push((Op::Write, PathBuf::from("/dev/null")));
             assert!(questions.len() >= MIN_QUESTIONS, "{}", questions.len());
             let kernel = open_all(&cage, &grants, &questions);
             let mut asked: Vec<Asked> = Vec::new();
             for ((op, path), k) in questions.iter().zip(kernel) {
                 let answer = cage.explain_with(op.clone(), path, &grants).unwrap();
+                // Whether a directory around a hidden path can be listed on
+                // T2 is not answered.
+                if answer.decision == Decision::NotModelled && path.is_dir() && lane.in_pieces() {
+                    continue;
+                }
                 asked.push(Asked {
                     question: format!("{lane} {name}: {op} {}", path.display()),
                     answer,

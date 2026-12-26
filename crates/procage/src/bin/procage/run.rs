@@ -243,7 +243,7 @@ pub fn main(args: &mut Args) -> i32 {
     }
     let mut options = parsed.consent.cage_options();
     if !parsed.no_violations {
-        options = options.with_violations();
+        options = options.with_file_violations();
     }
     let (cage, relaxed) = match Cage::fit(&policy, &options, &parsed.consent.relax) {
         Ok(x) => x,

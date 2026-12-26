@@ -171,6 +171,11 @@ pub struct Receipt {
     /// addresses (`CageOptions::with_local_decisions`).
     #[serde(default)]
     pub egress_decider_local: bool,
+    /// True when the caller's path decider
+    /// (`CageOptions::with_path_decider`) answered the opens the policy does
+    /// not grant: the run could open files the policy does not name.
+    #[serde(default)]
+    pub path_decider: bool,
     /// The resource limits the run had (the policy's `limits`; `core_bytes`
     /// is always set): each holds per process, `run_memory_bytes` for the
     /// run as a whole.
@@ -328,6 +333,9 @@ pub enum ReceiptCoverage {
     Observed,
     /// Every refused system call (Linux, exact).
     SystemCalls,
+    /// Every refused system call, and refused file accesses as procage
+    /// worked them out (Linux, `CageOptions::with_file_violations`).
+    SystemCallsAndFiles,
     /// Reporting could not start or stopped.
     Unavailable,
     /// This platform does not report denials.
@@ -437,6 +445,7 @@ pub(crate) struct CageFacts {
     waivers: Vec<HardDenyClass>,
     egress_decider: bool,
     egress_decider_local: bool,
+    path_decider: bool,
     limits: procage_policy::Rlimits,
 }
 
@@ -447,6 +456,7 @@ impl CageFacts {
         let proxied = matches!(policy.net, procage_policy::Network::Proxy(_));
         self.egress_decider = proxied && options.decides();
         self.egress_decider_local = proxied && options.decides_local();
+        self.path_decider = options.path_decider.is_some();
         self
     }
 
@@ -482,6 +492,7 @@ impl CageFacts {
             waivers: policy.waive.iter().copied().collect(),
             egress_decider: false,
             egress_decider_local: false,
+            path_decider: false,
             limits: policy.limits.clone(),
         }
     }
@@ -538,6 +549,7 @@ impl RunFacts {
             Coverage::Off => (ReceiptCoverage::Off, None, false),
             Coverage::Observed => (ReceiptCoverage::Observed, None, true),
             Coverage::SystemCalls => (ReceiptCoverage::SystemCalls, None, true),
+            Coverage::SystemCallsAndFiles => (ReceiptCoverage::SystemCallsAndFiles, None, true),
             Coverage::Unavailable(why) => (ReceiptCoverage::Unavailable, Some(why.clone()), false),
             _ => (ReceiptCoverage::Unsupported, None, false),
         };
@@ -559,6 +571,7 @@ impl RunFacts {
             waivers: c.waivers.clone(),
             egress_decider: c.egress_decider,
             egress_decider_local: c.egress_decider_local,
+            path_decider: c.path_decider,
             limits: c.limits.clone(),
             run_memory: self.run_memory,
             violations: ReceiptViolations {

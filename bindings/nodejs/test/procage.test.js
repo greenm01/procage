@@ -845,17 +845,48 @@ describe("suggest", () => {
   const outside = workspace();
   const policy = preset(ws);
 
+  it("a path decider gives a run the file it asked for", async () => {
+    const [yes, no] = ["yes", "no"].map((n) => join(outside, n));
+    for (const f of [yes, no]) writeFileSync(f, `<${f.slice(outside.length + 1)}>`);
+    const made = join(outside, "made");
+    const asked = [];
+    const decidePath = async (open) => {
+      asked.push(open);
+      return open.path !== no;
+    };
+    assert.throws(() => new Cage(policy, { decidePath: 1 }), TypeError);
+    let c;
+    try {
+      c = cage(policy, { decidePath });
+    } catch (e) {
+      assert.ok(e instanceof UnsupportedError, e);
+      assert.match(e.message, /path decider/);
+      return;
+    }
+    assert.ok(!MACOS);
+    const done = await run(c, ["/bin/sh", "-c", `cat '${yes}'; cat '${yes}'; cat '${no}'; echo x > '${made}'; true`]);
+    assert.equal(done.stdout, "<yes><yes>", done.stderr);
+    assert.equal(readFileSync(made, "utf8"), "x\n");
+    assert.deepEqual(
+      asked.map((o) => [o.path, o.access, o.creates]),
+      [[yes, "read", false], [no, "read", false], [made, "write", true]],
+    );
+    assert.equal(done.receipt.path_decider, true);
+    assert.equal((await run(cage(policy), ["/bin/true"])).receipt.path_decider, false);
+  });
+
   it("a denied write suggests that path, and the retry succeeds", async () => {
     // An existing file: Landlock grants only paths that exist at spawn.
     const target = join(outside, "kept");
     writeFileSync(target, "old\n");
-    const c = cage(policy, { violations: true });
+    const c = cage(policy, { fileViolations: true });
     const running = await c.spawn(["/bin/sh", "-c", `read go; echo x > '${target}' && echo written || echo denied`], { stdin: true });
     const done = await run(c, ["/bin/sh", "-c", `echo x > '${target}'`]);
     assert.notEqual(done.exitCode, 0);
-    // Linux records refused system calls, not file denials: there the
-    // caller states the denial the kernel just made.
-    const write = MACOS
+    // Where the run cannot be supervised (a container's seccomp profile),
+    // the record says so, and the caller states the denial it saw.
+    const recorded = done.receipt.violations.coverage !== "system-calls";
+    const write = recorded
       ? done.violations.find((v) => v.kind === "write" && v.target === target)
       : { kind: "write", target, deniedBy: "not-granted" };
     assert.ok(write, JSON.stringify(done.violations));

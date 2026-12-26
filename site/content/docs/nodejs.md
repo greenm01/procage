@@ -43,6 +43,7 @@ An unknown option throws `TypeError`.
 | Option | Effect |
 |---|---|
 | `violations: true` | Records what the sandbox denied ([violations](@/docs/violations.md)) |
+| `fileViolations: true` | The same, with refused [files](@/docs/violations.md#files) on Linux too, at some 5 µs for each file a run opens |
 | `relax: [name]` | Accepts named relaxations, applied only where the host needs them |
 | `acceptSpawnSnapshot: true` | Accepts the masks Linux takes from the file system at spawn |
 | `allow: [construct]` | Accepts approximations by name, such as `"exec-program"` for `"exec": "program"` on Linux ([which exec setting](@/docs/policies.md#which-exec-setting)) |
@@ -53,10 +54,11 @@ An unknown option throws `TypeError`.
 | `linkExempt: [path]` | Trees whose protected files may have another name, such as a clone's `.git/objects` ([audits](@/docs/audits.md)) |
 | `outputLimit: n` | Bytes of each stream `output()` and `run` keep (64 MiB); `truncated` says when there was more |
 | `decide: (flow) => …` | Asked about each flow the allowlist does not allow, once per host, port and run; `flow` is `{ host, port, protocol, run }`. Only `true`, or a promise of it, allows ([deciding each flow](@/docs/proxy.md#deciding-each-flow)) |
-| `decideTimeoutMs: n` | How long an answer may take (30 000); after it, the flow is denied |
+| `decidePath: (request) => …` | Linux: asked about each open the policy does not grant, while the program waits; `request` is `{ path, access, creates, run }`. Only `true`, or a promise of it, opens the file ([deciding an open](@/docs/violations.md#deciding-an-open)); macOS throws `UnsupportedError` |
+| `decideTimeoutMs: n` | How long an answer of `decide` or `decidePath` may take (30 000); after it, the answer is no |
 | `decideLocal: true` | Offers `decide` [loopback and private addresses](@/docs/proxy.md#deciding-local-addresses) too |
 
-`decide` runs on the event loop; `run(policy, command, { decide })` passes it to the cage it makes.
+`decide` runs on the event loop; `run(policy, command, { decide })` passes it to the cage it makes, and `decidePath` likewise.
 
 ## Runs
 
@@ -67,7 +69,7 @@ An unknown option throws `TypeError`.
 Streams:
 
 - `run.stdin` (with `spawn(…, { stdin: true })`) is a `Writable`; ending it closes the pipe. `run.stdout` and `run.stderr` are `Readable`s, read only as fast as they are consumed: a child that writes faster blocks, and the host holds a pipe's buffer, no more. `output()` rejects a stream already taken.
-- `run.violationStream({ signal })`: an async iterator of each violation as it happens, ending once the child has exited and the record is complete; once per run (again throws `ProcageError`; without `violations: true` `UnsupportedError`). Aborting `signal` stops the iteration, not the run. A reader more than 1,024 behind finds the rest in `violations()`. `deniedBy` is `not-granted`, `hard-deny:<class>`, `protect`, `hide`, `layer`, `lifetime`, `older-kernel`, `exec`, `allowlist` or `unknown:<code>`.
+- `run.violationStream({ signal })`: an async iterator of each violation as it happens, ending once the child has exited and the record is complete; once per run (again throws `ProcageError`; without a violations option `UnsupportedError`). Aborting `signal` stops the iteration, not the run. A reader more than 1,024 behind finds the rest in `violations()`. `deniedBy` is `not-granted`, `hard-deny:<class>`, `protect`, `hide`, `layer`, `lifetime`, `older-kernel`, `exec`, `allowlist` or `unknown:<code>`.
 - `run.pty` (with `withNewPty()`): a `Duplex` on the terminal's controller with `device` and `resize({ rows, cols })`. Such a run has no pipes, and `run()` refuses its cage.
 
 Spawning, waiting and reading run on threads of their own, not on the libuv thread pool: many runs proceed at once, the event loop stays free, and pending runs never starve `fs`, `dns` or `crypto`. No JavaScript runs in the child; the child sequence is procage's own system calls. A run ends, and every process it started is killed, on `kill()`, `close()`, disposal, an aborted signal, a timeout, garbage collection of the `Run`, or the exit of the Node process. A process killed with `SIGKILL` runs no exit hook: on Linux the child still dies with its parent; on macOS it does not.

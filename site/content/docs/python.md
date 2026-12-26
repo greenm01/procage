@@ -46,6 +46,7 @@ Custom policies are written as JSON documents, not built in Python.
 | Option | Effect |
 |---|---|
 | `violations=True` | Records what the sandbox denied ([violations](@/docs/violations.md)) |
+| `file_violations=True` | The same, with refused [files](@/docs/violations.md#files) on Linux too, at some 5 µs for each file a run opens |
 | `relax=[name]` | Accepts named relaxations and applies those the host needs (`cage.relaxed`): `leave-out-protect`, `leave-out-hide`, `no-unix-sockets`, `signals-same-user`, `no-loopback`, `no-data-limit`, `no-run-memory-limit`, `waive:<class>`. The workspace presets need `waive:trust-handoff` on Linux tier T2 |
 | `accept_spawn_snapshot=True` | Accepts the masks Linux takes from the file system at spawn |
 | `allow=[construct]` | Accepts approximations by name, such as `"exec-program"` for `"exec": "program"` on Linux ([which exec setting](@/docs/policies.md#which-exec-setting)) |
@@ -56,7 +57,8 @@ Custom policies are written as JSON documents, not built in Python.
 | `link_exempt=[path]` | Trees whose protected files may have another name, such as a clone's `.git/objects` ([audits](@/docs/audits.md)) |
 | `output_limit=n` | Bytes of each stream `communicate` and `run` keep (64 MiB); `truncated` says when there was more |
 | `decide=fn` | `fn(flow)` is asked about each flow the allowlist does not allow, once per host, port and run; `flow` is a `procage.Flow` (`host`, `port`, `protocol`, `run`). Only `True` allows ([deciding each flow](@/docs/proxy.md#deciding-each-flow)) |
-| `decide_timeout=30.0` | Seconds an answer may take; after it, the flow is denied |
+| `decide_path=fn` | Linux: `fn(request)` is asked about each open the policy does not grant, while the program waits; `request` is a `procage.PathRequest` (`path`, `access`, `creates`, `run`). Only `True` opens the file ([deciding an open](@/docs/violations.md#deciding-an-open)); macOS raises `UnsupportedError` |
+| `decide_timeout=30.0` | Seconds an answer of `decide` or `decide_path` may take; after it, the answer is no |
 | `decide_local=True` | Offers `decide` [loopback and private addresses](@/docs/proxy.md#deciding-local-addresses) too |
 
 A plain `fn` runs on a thread of its own with the GIL held; an `async def` runs on the event loop the cage was made on, so start such runs with `run_async`. `procage.run(policy, ..., decide=fn)` passes it to the cage it makes.
@@ -69,7 +71,7 @@ A plain `fn` runs on a thread of its own with the GIL held; an `async def` runs 
 
 - `pid`, `poll()`, `wait(timeout=None)`, `await wait_async()`, `communicate(input=None, timeout=None)`, `kill()`;
 - `stdin`, `stdout`, `stderr`: binary file objects on the pipes, read as the child writes (`for line in run.stdout`); `stdout_async()` and `stderr_async()` yield chunks for asyncio. A child that writes faster than the host reads blocks: the host holds a pipe's buffer, no more. `communicate()` refuses a stream already taken;
-- `violation_stream()`: each violation as it happens, for `for` and `async for`, ending once the child has exited and the record is complete; once per run (again raises `Error`; without `violations=True` `UnsupportedError`). Leaving the loop does not end the run. A reader more than 1,024 behind finds the rest in `violations()`;
+- `violation_stream()`: each violation as it happens, for `for` and `async for`, ending once the child has exited and the record is complete; once per run (again raises `Error`; without a `violations` option `UnsupportedError`). Leaving the loop does not end the run. A reader more than 1,024 behind finds the rest in `violations()`;
 - `violations()`: dicts with `pid`, `process`, `operation`, `kind`, `target`, `denied_by` (`not-granted`, `hard-deny:<class>`, `protect`, `hide`, `layer`, `lifetime`, `older-kernel`, `exec`, `allowlist` or `unknown:<code>`), `repeats` and the sentence `message` (see [violations](@/docs/violations.md));
 - `pty`: with `with_new_pty()`, a file object on the terminal's controller (`fileno()`, `device`, `resize(rows, cols)`; reading at the end returns `b""`). Such a run has no pipes, and `procage.run` refuses its cage;
 - `receipt()`: the run's [receipt](@/docs/receipts.md) as a dict once the child has exited.

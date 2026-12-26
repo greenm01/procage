@@ -42,12 +42,26 @@ pub(super) fn right(op: &Op) -> AccessFs {
     }
 }
 
+/// The right `op` needs on a file with `mode`: reading a directory lists
+/// it, writing to one makes a file in it.
+fn needed(op: &Op, mode: u32) -> AccessFs {
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFDIR: u32 = 0o040_000;
+    match op {
+        Op::Read if mode & S_IFMT == S_IFDIR => AccessFs::READ_DIR,
+        Op::Write if mode & S_IFMT == S_IFDIR => AccessFs::MAKE_REG,
+        op => right(op),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Model {
     plan: LinuxPlan,
     policy: Policy,
     /// The policy's read, write and exec rules on a path, by path.
     allows: BTreeMap<AbsPath, Vec<FsRule>>,
+    /// The control files of git directories, anywhere.
+    git: Vec<Glob>,
 }
 
 /// Whether `glob` matches `path` or a directory above it.
@@ -94,10 +108,15 @@ impl Model {
                 allows.entry(p).or_default().push(rule.clone());
             }
         }
+        let git = crate::presets::HANDOFF_GIT_CONTROL
+            .iter()
+            .filter_map(|p| Glob::new(&alloc::format!("/**/{p}/**")).ok())
+            .collect();
         Model {
             plan,
             policy: policy.clone(),
             allows,
+            git,
         }
     }
 
@@ -166,14 +185,7 @@ impl Model {
                 }));
         // The git structure the T1 walk covers: control files of submodule
         // and worktree git directories under a writable tree.
-        let git = writable
-            && class.pin_git
-            && crate::presets::HANDOFF_GIT_CONTROL.iter().any(|p| {
-                let glob = crate::glob::Glob::new(&alloc::format!("/**/{p}/**"));
-                glob.ok()
-                    .and_then(|g| super::regex::Regex::new(&g.to_sbpl_regex()))
-                    .is_some_and(|r| r.is_match(path))
-            });
+        let git = writable && class.pin_git && self.git.iter().any(|g| g.matches(path));
         home || system || anywhere || git
     }
 
@@ -242,8 +254,14 @@ impl Model {
         Decider::Base(self.policy.base)
     }
 
-    pub(super) fn decide(&self, op: &Op, path: &AbsPath, context: &Context) -> Verdict {
-        let need = right(op);
+    pub(super) fn decide(&self, op: &Op, path: &AbsPath, mode: u32, context: &Context) -> Verdict {
+        let mut need = needed(op, mode);
+        // Executing opens the file for reading too: with execution left
+        // unhandled (`Exec::Any`), that is what decides.
+        if *op == Op::Exec && !self.plan.landlock.handled_fs.contains(need) {
+            need = AccessFs::READ_FILE;
+        }
+        let writes = *op == Op::Write;
         let p = path.as_bytes();
         let denied = |by, caveat| Verdict {
             decision: Decision::Denied,
@@ -252,7 +270,7 @@ impl Model {
         };
         // Covers deny over every Landlock rule.
         for class in &self.plan.classes {
-            let applies = class.hide || need == AccessFs::WRITE_FILE;
+            let applies = class.hide || writes;
             let covered = self.t1() || class.hide;
             if applies && covered && self.class_covers(class, p, context) {
                 let caveat = if self.t1() { SPAWN_COVER } else { PIECEWISE };
@@ -264,14 +282,14 @@ impl Model {
                 Mount::Mask(m) if subpath(p, bytes(m)) => {
                     return denied(self.rule_for(m, Access::Hide), None);
                 }
-                Mount::ReadOnlyBind(m) if need == AccessFs::WRITE_FILE && subpath(p, bytes(m)) => {
+                Mount::ReadOnlyBind(m) if writes && subpath(p, bytes(m)) => {
                     return denied(self.rule_for(m, Access::Protect), None);
                 }
                 _ => {}
             }
         }
         for deny in &self.plan.deny_globs {
-            if (deny.hide || need == AccessFs::WRITE_FILE) && matches_above(&deny.glob, p) {
+            if (deny.hide || writes) && matches_above(&deny.glob, p) {
                 return denied(self.deny_rule(deny), Some(GLOB_DENIED_AT_SPAWN));
             }
         }
@@ -279,13 +297,6 @@ impl Model {
             if subpath(p, bytes(hidden)) {
                 return denied(self.rule_for(hidden, Access::Hide), Some(PIECEWISE));
             }
-        }
-        if !self.plan.landlock.handled_fs.contains(need) {
-            return Verdict {
-                decision: Decision::Allowed,
-                by: Decider::Unhandled,
-                caveat: None,
-            };
         }
         let mut best: Option<(Decider, Option<&'static str>)> = None;
         for rule in &self.plan.landlock.rules {
@@ -324,7 +335,16 @@ impl Model {
                 best = Some((by, caveat));
             }
         }
+        // On T2 a tree around a hidden path is granted entry by entry, so
+        // whether it can be listed, or files made in it, depends on whether
+        // the hidden path was there at spawn.
+        let in_pieces = |need| need == AccessFs::READ_DIR || need == AccessFs::MAKE_REG;
         match best {
+            Some(_)
+                if in_pieces(need) && self.hidden_piecewise(context).any(|h| subpath(&h, p)) =>
+            {
+                Verdict::not_modelled()
+            }
             Some((by, caveat)) => Verdict {
                 decision: Decision::Allowed,
                 by,

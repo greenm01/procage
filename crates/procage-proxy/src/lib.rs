@@ -319,7 +319,8 @@ impl Proxy {
     }
 
     /// Serves `listeners` until the returned [`Run`] is dropped or closed,
-    /// calling `on_refusal` for each refused request.
+    /// calling `on_refusal` for each refused request, before the client gets
+    /// its answer: once a client knows, so do you.
     ///
     /// Each listener gets a thread that blocks in `accept` (the listeners
     /// are set to blocking mode): an idle run never wakes, and a connection
@@ -594,7 +595,10 @@ impl Shared {
     }
 
     pub(crate) fn refuse(&self, refusal: Refusal) {
-        (self.on_refusal)(refusal);
+        // A panic there is the caller's: the client still gets its answer.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.on_refusal)(refusal);
+        }));
     }
 
     /// Decides and opens `host:port` for a request of `protocol`.

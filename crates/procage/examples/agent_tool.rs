@@ -5,19 +5,18 @@
 //! cargo run --example agent_tool
 //! ```
 //!
-//! The command writes a file outside the workspace, and `.envrc` in it (a
+//! The command writes a file outside the workspace, and to `.envrc` in it (a
 //! file a shell hook later runs: the trust-handoff class denies it). The
 //! first run is denied both; the example lists the violations by kind,
 //! asks `suggest` for the change that would allow each, approves only
 //! changes that grant a path (never one that lifts a protection: that is
 //! the user's call), and runs the command again under the widened policy:
-//! the note is written, `.envrc` is still denied. On Linux, file denials
-//! come from Landlock, which reports them only to the audit subsystem: the
-//! record lists refused system calls only, so there is nothing to suggest.
+//! the note is written, `.envrc` is still denied (not on Linux tier T2, which
+//! cannot protect it: `tool` accepts that, and says so).
 
 use std::process::Command;
 
-use procage::policy::{AbsPath, Policy, presets};
+use procage::policy::{AbsPath, Construct, HardDenyClass, LowerOptions, Policy, Relax, presets};
 use procage::{Cage, CageOptions, Output, ViolationKind, suggest};
 
 fn main() {
@@ -34,6 +33,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let outside = base.join("outside");
     std::fs::create_dir_all(&workspace)?;
     std::fs::create_dir_all(&outside)?;
+    let envrc = workspace.join(".envrc");
+    std::fs::write(&envrc, "")?;
     let target = outside.join("note.txt");
     let script = format!(
         "echo hello > '{}'; echo 'export X=1' > .envrc",
@@ -69,7 +70,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let second = tool(&policy, &script)?;
         println!("second run: {}", second.status);
         println!("wrote: {}", std::fs::read_to_string(&target)?.trim());
-        println!(".envrc written: {}", workspace.join(".envrc").exists());
+        println!(".envrc changed: {}", !std::fs::read(&envrc)?.is_empty());
     }
     let _ = std::fs::remove_dir_all(&base);
     Ok(())
@@ -77,6 +78,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// The tool: `script` in a cage of `policy` that reports violations.
 fn tool(policy: &Policy, script: &str) -> Result<Output, Box<dyn std::error::Error>> {
-    let cage = Cage::with_options(policy, &CageOptions::default().with_violations())?;
+    // On Linux files are granted and protected as they are at the spawn, and
+    // tier T2 cannot protect names in a writable tree. macOS needs neither.
+    let lower = LowerOptions::default()
+        .accept_spawn_snapshot()
+        .allow(Construct::FsLiteral);
+    let (cage, relaxed) = Cage::fit(
+        policy,
+        &CageOptions::default()
+            .with_lower(lower)
+            .with_file_violations(),
+        &Relax::new().waive(HardDenyClass::TrustHandoff),
+    )?;
+    for r in &relaxed {
+        println!("  accepted: {r}");
+    }
     Ok(cage.output(Command::new("/bin/sh").args(["-c", script]))?)
 }

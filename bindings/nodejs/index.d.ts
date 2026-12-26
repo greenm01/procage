@@ -80,7 +80,7 @@ export interface DiffOptions {
 /**
  * The rule that decides: `kind` is `rule` (with `rule`), `grant` (with
  * `name`), `hard-deny` (with `class`), `base` (with `base`), `setting`
- * (with `name`), `layer`, `unhandled` or `default`.
+ * (with `name`), `layer` or `default`.
  */
 export interface Decider {
   kind: string;
@@ -143,9 +143,25 @@ export interface Flow {
   readonly run: number;
 }
 
+/** An open the policy does not grant, offered to `decidePath`. */
+export interface PathRequest {
+  /** The file's real path: absolute, every symbolic link resolved. */
+  readonly path: string;
+  readonly access: "read" | "write" | "read-write";
+  /** Whether the open would make the file. */
+  readonly creates: boolean;
+  /** The run's id (its process id). */
+  readonly run: number;
+}
+
 export interface CageOptions {
   /** Record what the sandbox denied. */
   violations?: boolean;
+  /**
+   * Record refused file accesses on Linux too (with `violations`, which it
+   * implies). Every call that opens a file takes some 5 µs longer.
+   */
+  fileViolations?: boolean;
   /** Relaxations applied only where the host needs them. */
   relax?: Relaxation[];
   /** Accept the Linux approximations taken from the file system at spawn. */
@@ -174,7 +190,15 @@ export interface CageOptions {
    * value, a throw, a rejection or the timeout denies.
    */
   decide?: (flow: Flow) => boolean | Promise<boolean>;
-  /** How long `decide` may take, in milliseconds (30 000). */
+  /**
+   * Linux: asked about an open the policy does not grant, while the open
+   * waits, once per path and access in a run. `true` in time gives the run
+   * the file; anything else refuses. Asked only about ordinary files and
+   * directories to list that no rule or hard-deny class denies. Throws
+   * `UnsupportedError` where it cannot work (macOS, no seccomp listener).
+   */
+  decidePath?: (open: PathRequest) => boolean | Promise<boolean>;
+  /** How long `decide` and `decidePath` may take, in milliseconds (30 000). */
   decideTimeoutMs?: number;
   /**
    * Offer `decide` loopback, private and unique local addresses and
@@ -324,6 +348,8 @@ export interface Receipt {
   egress_decider?: boolean;
   /** Whether that decider was offered local addresses (`decideLocal`). */
   egress_decider_local?: boolean;
+  /** Whether a path decider answered opens the policy does not grant (`decidePath`). */
+  path_decider?: boolean;
   violations?: { coverage?: string; reason?: string; complete?: boolean; count?: number; dropped?: number };
   exit?: { code?: number; signal?: number; ended_by_caller?: boolean };
   audit?: Record<string, unknown>;
@@ -374,6 +400,8 @@ export interface RunOptions extends SpawnOptions {
   check?: boolean;
   /** With a policy: the cage's `decide` (see `CageOptions`). */
   decide?: CageOptions["decide"];
+  /** With a policy: the cage's `decidePath`. */
+  decidePath?: CageOptions["decidePath"];
   /** With a policy: the cage's `decideTimeoutMs`. */
   decideTimeoutMs?: number;
   /** With a policy: the cage's `decideLocal`. */

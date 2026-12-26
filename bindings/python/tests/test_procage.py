@@ -1038,16 +1038,16 @@ class Suggest(unittest.TestCase):
         # An existing file: Landlock grants only paths that exist at spawn.
         target = f"{self.outside}/kept"
         Path(target).write_text("old\n")
-        c = cage(self.policy, violations=True)
+        c = cage(self.policy, file_violations=True)
         with c.spawn(["/bin/sh", "-c", f"read go; echo x > '{target}' && echo written || echo denied"], cwd=self.ws, stdin="pipe") as running:
             done = sh(c, f"echo x > '{target}'", cwd=self.ws)
             self.assertNotEqual(done.returncode, 0)
-            if MACOS:
+            if done.receipt["violations"]["coverage"] != "system-calls":
                 writes = [v for v in done.violations if v["kind"] == "write" and v["target"] == target]
                 self.assertTrue(writes, done.violations)
             else:
-                # Linux records refused system calls, not file denials: the
-                # caller states the denial the kernel just made.
+                # The run could not be supervised (a container's seccomp
+                # profile): the caller states the denial it saw.
                 writes = [{"kind": "write", "target": target, "denied_by": "not-granted"}]
             s = procage.suggest(self.policy, writes[0])
             self.assertIsNotNone(s)
@@ -1071,6 +1071,34 @@ class Suggest(unittest.TestCase):
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(Path(target).read_text(), "x\n")
         self.assertEqual(json.loads(self.policy.to_json()), json.loads(procage.Policy.preset("agent_workspace", workspace=self.ws).to_json()))
+
+    def test_a_path_decider_gives_a_run_the_file_it_asked_for(self) -> None:
+        yes, no, made = (f"{self.outside}/{n}" for n in ("yes", "no", "made"))
+        Path(yes).write_text("<yes>")
+        Path(no).write_text("<no>")
+        asked: list[procage.PathRequest] = []
+
+        def decide(open: procage.PathRequest) -> bool:
+            asked.append(open)
+            return str(open.path) != no
+
+        with self.assertRaises(TypeError):
+            procage.Cage(self.policy, decide_path=1)  # type: ignore[arg-type]
+        try:
+            c = cage(self.policy, decide_path=decide)
+        except procage.UnsupportedError as e:
+            self.assertIn("path decider", str(e))
+            return
+        self.assertFalse(MACOS)
+        done = sh(c, f"cat '{yes}'; cat '{yes}'; cat '{no}'; echo x > '{made}'; true", cwd=self.ws)
+        self.assertEqual(done.stdout, b"<yes><yes>", done.stderr)
+        self.assertEqual(Path(made).read_text(), "x\n")
+        self.assertEqual(
+            [(str(o.path), o.access, o.creates) for o in asked],
+            [(yes, "read", False), (no, "read", False), (made, "write", True)],
+        )
+        self.assertIn("read", repr(asked[0]))
+        self.assertTrue(done.receipt["path_decider"])
 
     def test_a_protect_rule_suggestion_weakens(self) -> None:
         locked = f"{self.ws}/locked"

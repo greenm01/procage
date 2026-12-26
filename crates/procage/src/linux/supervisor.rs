@@ -9,7 +9,9 @@
 //! - under `Network::Proxy` on tier T1, `connect`, routed to the run's proxy
 //!   (transparent egress, see [`super::transparent`]);
 //! - under `Signals::SelfAndChildren` on tier T2 below Landlock ABI 6, the
-//!   calls that send a signal and `fcntl(F_SETOWN)`: see [`super::signals`].
+//!   calls that send a signal and `fcntl(F_SETOWN)`: see [`super::signals`];
+//! - with file reporting or a path decider, the calls that open, execute and
+//!   change files: see [`super::files`].
 //!
 //! The child hands over the listener (and with `Exec::Never` the read end of
 //! the sentinel, a pipe whose close-on-exec write end only the child holds)
@@ -32,8 +34,8 @@ use std::time::{Duration, SystemTime};
 use procage_policy::linux::endpoint::{self, Addr, Call};
 use procage_policy::linux::{Action, SeccompRule, Syscall};
 
-use super::{seccomp, signals, sys};
-use crate::violation::{DeniedBy, Sink, Violation, lock};
+use super::{files, seccomp, signals, sys};
+use crate::violation::{DeniedBy, Sink, Violation, ViolationKind, lock};
 
 /// What the hand-over gave.
 pub(crate) enum Started {
@@ -80,6 +82,14 @@ pub(crate) struct Signals {
     pub(crate) home: Option<libc::pid_t>,
 }
 
+/// A run whose file calls the supervisor looks at, and with a path decider
+/// the number of the child's end of the hand-over socket (for the
+/// confirmation).
+pub(crate) struct Files {
+    pub(crate) files: files::Files,
+    pub(crate) child_socket: Option<libc::c_int>,
+}
+
 /// What a supervisor keeps until no process of its run is left.
 pub(crate) type Keep = Arc<Mutex<Option<Box<dyn Send>>>>;
 
@@ -116,6 +126,7 @@ pub(crate) fn start(
     record: Option<Sink>,
     net: Option<Net>,
     signals: Option<Signals>,
+    files: Option<Files>,
 ) -> std::io::Result<Pending> {
     let (wake_read, wake_write) = sys::pipe()?;
     let (tell, started) = mpsc::sync_channel(1);
@@ -140,7 +151,8 @@ pub(crate) fn start(
                     let child_socket = net
                         .as_ref()
                         .map(|n| n.child_socket)
-                        .or(signals.map(|s| s.child_socket));
+                        .or(signals.map(|s| s.child_socket))
+                        .or(files.as_ref().and_then(|f| f.child_socket));
                     if let Some(child_socket) = child_socket {
                         // The child waits for this before its exec.
                         let confirmed = confirm(pid, at, child_socket);
@@ -161,6 +173,7 @@ pub(crate) fn start(
                     return;
                 }
             };
+            sys::take_turns(&listener);
             let done = Arc::new(Done::default());
             let _ = tell.send(Started::Serving(done.clone()));
             drop(tell);
@@ -178,6 +191,7 @@ pub(crate) fn start(
                 record.as_ref(),
                 net,
                 run.as_ref(),
+                files.map(|f| files::Watch::new(f.files)),
             );
         })?;
     Ok(Pending {
@@ -234,6 +248,7 @@ fn confirm(pid: libc::pid_t, at: u64, fd: libc::c_int) -> Result<(), (i32, &'sta
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "what one run is served with")]
 fn supervise(
     listener: Arc<OwnedFd>,
     sentinel: Option<&OwnedFd>,
@@ -242,6 +257,7 @@ fn supervise(
     record: Option<&Sink>,
     net: Option<Net>,
     run: Option<&signals::Run>,
+    files: Option<files::Watch>,
 ) {
     // Ended when this returns (no process of the run is left), before the
     // run's end is signalled: the proxy's refusals are in the record.
@@ -250,6 +266,7 @@ fn supervise(
         workers: Workers::new(listener.clone()),
         net,
     });
+    let shared = &listener;
     let listener = &*listener;
     let numbered: Vec<(u32, &SeccompRule)> = rules
         .iter()
@@ -288,6 +305,13 @@ fn supervise(
             }
             continue;
         }
+        if rule.is_none()
+            && let Some(files) = &files
+            && let Some(call) = files.call(n.nr)
+        {
+            files.see(shared, &n, call, record);
+            continue;
+        }
         // The run's own exec: the sentinel is open, so the program has not
         // started yet. Anything else is refused.
         if rule.is_some_and(|r| r.action == Action::Supervise)
@@ -324,7 +348,8 @@ fn supervise(
             record,
             pid,
             name,
-            operation,
+            operation.clone(),
+            ViolationKind::of(&operation),
             rule.and_then(|r| target(&r.syscall, &n.args)),
             match rule {
                 Some(r) => DeniedBy::from_reason(r.reason),
@@ -336,18 +361,19 @@ fn supervise(
 }
 
 /// Records one refused call.
-fn push(
+pub(super) fn push(
     record: &Sink,
     pid: u32,
     process: String,
     operation: String,
+    kind: ViolationKind,
     target: Option<String>,
     denied_by: DeniedBy,
 ) {
     lock(record).push(Violation {
         pid,
         process,
-        kind: crate::ViolationKind::of(&operation),
+        kind,
         operation,
         target,
         denied_by,
@@ -402,6 +428,7 @@ fn signal(
             pid,
             name,
             syscall.to_string(),
+            ViolationKind::of(syscall.as_str()),
             Some(target),
             DeniedBy::NotGranted,
         );
@@ -488,6 +515,7 @@ fn network(
             pid,
             name,
             operation.into(),
+            ViolationKind::Connect,
             Some(refused.0),
             refused.1,
         );
@@ -861,7 +889,7 @@ fn tgid_of(tid: u32) -> Option<u32> {
 }
 
 /// The process (thread group) of thread `tid` and its name.
-fn process_of(tid: u32) -> Option<(u32, String)> {
+pub(super) fn process_of(tid: u32) -> Option<(u32, String)> {
     let tgid = tgid_of(tid)?;
     let name = std::fs::read_to_string(format!("/proc/{tgid}/comm")).ok()?;
     Some((tgid, name.trim_end().to_string()))

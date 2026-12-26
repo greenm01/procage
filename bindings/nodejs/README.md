@@ -20,7 +20,7 @@ packed package, on Node.js 22.12 and 26.
 import { Cage, Policy, run } from "procage";
 
 const policy = Policy.preset("agent_workspace", { workspace: "/abs/project" });
-const cage = new Cage(policy, { violations: true, acceptSpawnSnapshot: true });
+const cage = new Cage(policy, { fileViolations: true, acceptSpawnSnapshot: true });
 const done = await run(cage, "npm test", { shell: true, timeout: 600_000 });
 console.log(done.exitCode, done.stdout, done.violations);
 ```
@@ -70,7 +70,7 @@ runs never hold the thread pool `fs` and `crypto` use.
 ## Cages and runs
 
 ```ts
-const cage = new Cage(policy, { violations: true }); // reuse for many runs
+const cage = new Cage(policy, { fileViolations: true }); // reuse for many runs
 await using run = await cage.spawn(["node", "tool.js"]); // Node 24+: ends the run at the block's end
 const { exitCode, stdout } = await run.output();
 ```
@@ -92,8 +92,11 @@ child has exited and the record is complete; once per run. Aborting its
 signal stops the iteration, not the run. Each violation has `pid`, `process`,
 `operation`, `kind` (`"read"`, `"write"`, `"exec"`, `"connect"`,
 `"signal"` or `"other"`; an open set: handle the kinds you know),
-`target`, `deniedBy`, `repeats` and `message`. A run ends, and every process it started is
-killed, on `kill()`, `close()`, disposal, an aborted signal, a timeout,
+`target`, `deniedBy`, `repeats` and `message`; `violations: true` leaves
+files out on Linux and costs nothing there. `decidePath: (open) => …` answers,
+on Linux, each open the policy does not grant while the program waits.
+
+A run ends, and every process it started is killed, on `kill()`, `close()`, disposal, an aborted signal, a timeout,
 garbage collection, or the exit of the Node process.
 
 ## Suggest, explain, diff, a terminal

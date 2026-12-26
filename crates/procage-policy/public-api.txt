@@ -103,7 +103,6 @@ pub procage_policy::explain::Decider::Layer
 pub procage_policy::explain::Decider::None
 pub procage_policy::explain::Decider::Rule(procage_policy::policy::FsRule)
 pub procage_policy::explain::Decider::Setting(&'static str)
-pub procage_policy::explain::Decider::Unhandled
 impl core::clone::Clone for procage_policy::explain::Decider
 pub fn procage_policy::explain::Decider::clone(&self) -> Self
 impl core::cmp::Eq for procage_policy::explain::Decider
@@ -374,6 +373,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::explain::DiffEn
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::explain::DiffEntry
 pub struct procage_policy::explain::Explainer
 impl procage_policy::explain::Explainer
+pub fn procage_policy::explain::Explainer::decide(&self, &procage_policy::explain::Question, &procage_policy::explain::Context) -> core::result::Result<procage_policy::explain::Answer, procage_policy::explain::ExplainError>
 pub fn procage_policy::explain::Explainer::explain(&self, &procage_policy::explain::Question, &procage_policy::explain::Context) -> core::result::Result<procage_policy::explain::Answer, procage_policy::explain::ExplainError>
 pub fn procage_policy::explain::Explainer::new(&procage_policy::policy::Policy, procage_policy::lower::Target, &procage_policy::lower::LowerOptions) -> core::result::Result<Self, procage_policy::lower::LowerError>
 pub fn procage_policy::explain::Explainer::target(&self) -> procage_policy::lower::Target

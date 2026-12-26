@@ -4,6 +4,7 @@
 mod cgroup;
 mod child;
 mod classes;
+mod files;
 mod globs;
 mod probe;
 mod seccomp;
@@ -194,8 +195,14 @@ pub struct Cage {
     filter: Arc<[seccomp::Insn]>,
     homes: Vec<PathBuf>,
     walk_limit: usize,
-    /// With violation reporting: the filter whose `EPERM` denies notify.
+    /// With violation reporting or a path decider: the filter whose `EPERM`
+    /// denies notify (reporting), and which hands over the file calls in
+    /// `files`.
     notifying: Option<Arc<[seccomp::Insn]>>,
+    /// Whether runs keep a record of what they were denied.
+    violations: bool,
+    /// The file calls the supervisor looks at, and why.
+    files: Option<CageFiles>,
     /// The filter for [`Cage::exec`] under `Lifetime::Run`: the command
     /// keeps the caller's session, so `setpgid` is refused too. Never with
     /// supervised exec: no supervisor runs for an exec.
@@ -417,8 +424,33 @@ impl Cage {
             .transpose()
             .map_err(|name| CageError::Unsupported(Unsupported::Syscall { name }))?;
         let allowed = allowed.as_deref();
-        let build = |notify| {
-            seccomp::build(&plan.seccomp, allowed, &seccomp::NATIVE, notify)
+        // File calls go to the supervisor only where it can read them: a
+        // decider needs it, and without it the record says what it covers.
+        let looked_at = if options.file_violations || options.path_decider.is_some() {
+            match unsupervisable() {
+                None => Some(CageFiles {
+                    calls: files::observed(options.file_violations, allowed).into(),
+                    report: options.file_violations,
+                    decider: options.path_decider.clone(),
+                }),
+                Some(_) if options.path_decider.is_some() => {
+                    return Err(CageError::Unsupported(Unsupported::Setting {
+                        setting: "a path decider where this process cannot supervise its \
+                                  children (an enclosing seccomp listener, Yama, or a \
+                                  container's seccomp profile)",
+                    }));
+                }
+                Some(_) => None,
+            }
+        } else {
+            None
+        };
+        let observed: Vec<u32> = looked_at
+            .iter()
+            .flat_map(|f| f.calls.iter().map(|(nr, ..)| *nr))
+            .collect();
+        let build = |notify, observed: &[u32]| {
+            seccomp::build(&plan.seccomp, allowed, &seccomp::NATIVE, notify, observed)
                 .map_err(|name| CageError::Unsupported(Unsupported::Syscall { name }))
         };
         let unsupervised_rules: Vec<_> = plan
@@ -429,15 +461,15 @@ impl Cage {
             .collect();
         let unsupervised = if supervised_exec {
             Some(Arc::from(
-                seccomp::build(&unsupervised_rules, allowed, &seccomp::NATIVE, false)
+                seccomp::build(&unsupervised_rules, allowed, &seccomp::NATIVE, false, &[])
                     .map_err(|name| CageError::Unsupported(Unsupported::Syscall { name }))?,
             ))
         } else {
             None
         };
-        let filter: Arc<[seccomp::Insn]> = build(false)?.into();
-        let notifying = if options.violations {
-            Some(Arc::from(build(true)?))
+        let filter: Arc<[seccomp::Insn]> = build(false, &[])?.into();
+        let notifying = if options.violations || looked_at.is_some() {
+            Some(Arc::from(build(options.violations, &observed)?))
         } else {
             None
         };
@@ -462,7 +494,7 @@ impl Cage {
                     }
                 };
                 let exec_build = |rules: &[SeccompRule]| {
-                    seccomp::build(rules, allowed, &seccomp::NATIVE, false)
+                    seccomp::build(rules, allowed, &seccomp::NATIVE, false, &[])
                         .map(Arc::<[seccomp::Insn]>::from)
                         .map_err(|name| CageError::Unsupported(Unsupported::Syscall { name }))
                 };
@@ -549,6 +581,8 @@ impl Cage {
             homes,
             walk_limit: options.walk_limit,
             notifying,
+            violations: options.violations,
+            files: looked_at,
             exec_filter,
             exec_lead,
             exec_signals_gap,
@@ -717,11 +751,17 @@ impl Cage {
         };
         #[cfg(not(feature = "proxy"))]
         let run_listeners: Option<Vec<((), std::net::TcpListener)>> = None;
-        let record = self.notifying.as_ref().map(|_| {
+        let record = self.violations.then(|| {
+            let coverage = match &self.files {
+                Some(files) if files.report => Coverage::SystemCallsAndFiles,
+                _ => Coverage::SystemCalls,
+            };
             Arc::new(std::sync::Mutex::new(crate::violation::Record::new(
-                Coverage::SystemCalls,
+                coverage,
             )))
         });
+        let late = Arc::new(files::Late::default());
+        let decides = self.files.as_ref().is_some_and(|f| f.decider.is_some());
         let keep = supervisor::Keep::default();
         // Tier T1's transparent egress: the run's names, shared by its DNS
         // answerer and its supervisor.
@@ -783,6 +823,17 @@ impl Cage {
                     record.clone(),
                     net,
                     signals,
+                    self.files.as_ref().map(|f| supervisor::Files {
+                        files: files::Files {
+                            calls: f.calls.clone(),
+                            explainer: self.explainer.clone(),
+                            late: late.clone(),
+                            t1: self.plan.tier == Tier::T1,
+                            report: f.report,
+                            decider: f.decider.clone(),
+                        },
+                        child_socket: decides.then(|| child_end.as_raw_fd()),
+                    }),
                 )
                 .map_err(SpawnError::Io)?;
                 (
@@ -791,7 +842,7 @@ impl Cage {
                         filter.to_vec(),
                         child_end,
                         self.supervised_exec,
-                        self.net.is_some() || self.signals,
+                        self.net.is_some() || self.signals || decides,
                     )),
                 )
             }
@@ -842,7 +893,7 @@ impl Cage {
             None => None,
         };
         let (dropped, removal, proc, mounts, pty, introduced, installed) =
-            self.prepare(command, args, session, entrance, notify, bridge)?;
+            self.prepare(command, args, session, entrance, notify, bridge, &late)?;
         // The link check is the last step before the fork.
         let run_audit = self
             .audit
@@ -852,6 +903,7 @@ impl Cage {
         Ok(Launch {
             pending,
             record,
+            late,
             dropped,
             removal,
             proc,
@@ -918,6 +970,7 @@ impl Cage {
         let Launch {
             pending,
             record,
+            late,
             dropped,
             removal,
             proc,
@@ -936,6 +989,7 @@ impl Cage {
             keep,
             ..
         } = launch;
+        let _ = late.run.set(inner.pid());
         let reporting = supervise(pending, record);
         #[cfg(feature = "proxy")]
         let proxy_run = match (&self.proxied, bridge_end, run_listeners) {
@@ -1161,7 +1215,15 @@ impl Cage {
                 "Cage::exec leaves no parent to supervise the exec".into(),
             )]);
         }
-        match self.prepare(command, args, session, None, None, None) {
+        match self.prepare(
+            command,
+            args,
+            session,
+            None,
+            None,
+            None,
+            &files::Late::default(),
+        ) {
             Ok((.., mounts, _, _, _installed)) => match self.audit.before_spawn(&args.grants) {
                 Ok(_) => {
                     let e = command.exec();
@@ -1178,6 +1240,7 @@ impl Cage {
     /// environment and the child sequence installed on `command`. Returns
     /// what was dropped from the environment, the temporary directory's
     /// removal, and whether a grant reaches other processes' `/proc` entries.
+    #[allow(clippy::too_many_arguments, reason = "the parts of one spawn")]
     fn prepare(
         &self,
         command: &mut Command,
@@ -1186,6 +1249,7 @@ impl Cage {
         cgroup: Option<sys::Entrance>,
         notify: Option<sys::Notify>,
         bridge: Option<sys::Bridge>,
+        late: &files::Late,
     ) -> Result<Prepared, SpawnError> {
         let keep = kept_fds(args.fds.iter().map(AsRawFd::as_raw_fd))?;
         crate::unix::start_in(command, self.workdir.as_deref())?;
@@ -1209,6 +1273,11 @@ impl Cage {
             }
         }
         let bound = self.bind(&grants, &declared)?;
+        if self.files.is_some() {
+            let context =
+                crate::explain::context(bound.clone(), &self.homes).map_err(SpawnError::Io)?;
+            let _ = late.context.set(context);
+        }
         // The environment is final before the program is looked up (its
         // `PATH`), as for `execvp`.
         let dropped = crate::unix::environment(command, &self.plan.hygiene.env)
@@ -1223,6 +1292,11 @@ impl Cage {
             }
             None
         };
+        if let Some(allowance) = &allowance {
+            let mut programs = vec![allowance.program.clone()];
+            programs.extend(allowance.interpreter.clone());
+            let _ = late.programs.set(programs);
+        }
         let service_covers = self.service_covers()?;
         let pty = if session == sys::Session::Terminal {
             let (pty, device) = crate::Pty::open().map_err(SpawnError::Io)?;
@@ -1650,6 +1724,14 @@ fn getfd_refused(errno: i32) -> String {
     }
 }
 
+/// The file calls a cage's supervisor looks at, and why.
+#[derive(Debug, Clone)]
+struct CageFiles {
+    calls: Arc<[(u32, &'static str, files::Call)]>,
+    report: bool,
+    decider: Option<crate::path_decider::PathDecider>,
+}
+
 /// A cage's supervised network: what it allows, whether Landlock backs
 /// the Unix `connect` and `bind` the kernel answers, and the host's first
 /// unprivileged port.
@@ -1758,6 +1840,8 @@ pub(crate) struct Launch {
     pending: Option<supervisor::Pending>,
     /// The run's record, with violation reporting.
     record: Option<crate::violation::Sink>,
+    /// What the supervisor learns of the run once it is known.
+    late: Arc<files::Late>,
     dropped: Vec<String>,
     removal: TmpdirGuard,
     proc: bool,
@@ -2235,7 +2319,7 @@ pub mod testing {
     pub fn install_outer_listener() -> std::io::Result<std::os::fd::OwnedFd> {
         use procage_policy::linux::{Action, Condition, SeccompRule, Syscall};
         let rule = SeccompRule::new(Syscall::Kcmp, Condition::Always, Action::Eperm, None);
-        let filter = super::seccomp::build(&[rule], None, &super::seccomp::NATIVE, true)
+        let filter = super::seccomp::build(&[rule], None, &super::seccomp::NATIVE, true, &[])
             .map_err(std::io::Error::other)?;
         sys::install_outer_listener(filter).map_err(std::io::Error::from_raw_os_error)
     }

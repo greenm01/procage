@@ -107,9 +107,12 @@ option and exit code: [Command line](https://hupe1980.github.io/procage/docs/cli
 - 🧾 **Receipts.** Every finished run says how it was caged: policy digest,
   backend and tier, and everything accepted short of the policy.
 - 🔎 **Violation reports.** A cage can say what the sandbox denied and which
-  rule denied it: every denial on macOS, every refused system call on Linux.
-  `procage::suggest` turns a denial into the narrowest change that would
-  allow it on the next spawn, marking those that lift a protection.
+  rule denied it, files included, on macOS and Linux. `procage::suggest`
+  turns a denial into the narrowest change that would allow it on the next
+  spawn, marking those that lift a protection.
+- 🙋 **Ask while it runs.** Your code can answer a connect to a host outside
+  the allowlist and, on Linux, an open the policy does not grant, while the
+  command waits.
 - 🌐 **Egress through an allowlist.** `Network::Proxy(allowlist)`: a run
   reaches the hosts the policy names through a proxy of its own, and nothing
   else. On Linux tier T1 this includes programs that ignore the proxy
@@ -162,8 +165,8 @@ tier T2; loopback networking on Linux is TCP only; loopback and proxy-only
 networking on tier T2 need `pidfd_getfd`, which Docker's default seccomp
 profile allows only with `--cap-add SYS_PTRACE` (without it the cage is a
 typed gap saying so); a memory limit for a whole run needs a cgroup
-delegated to you, and macOS enforces no memory limit; Landlock's file and
-network denials are not reported, allows on a case-sensitive macOS volume
+delegated to you, and macOS enforces no memory limit; Landlock's network
+denials are not reported, allows on a case-sensitive macOS volume
 are refused, and Linux case-folding directories are untested.
 
 ## ⏱️ Performance

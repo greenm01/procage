@@ -47,7 +47,7 @@ procage: 2 denials; each suggestion is shown, never applied (the command chose w
   cat (pid 65217) file-read-data /Users/me/.ssh/known_hosts: denied by the secrets hard-deny class
 ```
 
-Each denial names the rule that denied it and, where one exists, the narrowest change that would allow it on the next run ([`procage::suggest`](@/docs/violations.md)); a change that lifts a protection is marked `[weakens]`. Nothing is applied. Paths are printed with control characters escaped (`\x1b`), so a file name cannot rewrite your terminal. On macOS every denial is reported; on Linux, refused system calls (file denials there are not observable; see [violations](@/docs/violations.md)).
+Each denial names the rule that denied it and, where one exists, the narrowest change that would allow it on the next run ([`procage::suggest`](@/docs/violations.md)); a change that lifts a protection is marked `[weakens]`. Nothing is applied. Paths are printed with control characters escaped (`\x1b`), so a file name cannot rewrite your terminal. On Linux the record covers files and system calls, or system calls alone where `procage` cannot supervise the command; `--no-violations` also saves some 5 µs for each file the command opens there. See [violations](@/docs/violations.md).
 
 ### Additions and consent
 

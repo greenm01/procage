@@ -53,10 +53,14 @@ only `True` within `decide_timeout` (30 s) allows. `decide_local=True`
 offers it loopback and private addresses too. `policy.with_new_pty()` gives
 each run a terminal of its own.
 
+On Linux `Cage(policy, decide_path=lambda open: open.path.startswith("/srv/shared/"))`
+asks your callable about each file the policy does not grant, while the
+program waits; only `True` opens it.
+
 ## Runs
 
 ```python
-cage = procage.Cage(policy, violations=True)       # reuse for many runs
+cage = procage.Cage(policy, file_violations=True)  # reuse for many runs
 with cage.spawn(["python3", "tool.py"], env={"MODE": "ci"}) as run:
     out, err = run.communicate(timeout=60)
     print(run.returncode, run.violations())
@@ -80,7 +84,8 @@ with cage.spawn(["python3", "tool.py"], env={"MODE": "ci"}) as run:
 - `Run.violations()` gives dicts with `pid`, `process`, `operation`,
   `kind` (`"read"`, `"write"`, `"exec"`, `"connect"`, `"signal"` or
   `"other"`; an open set: match the kinds you handle), `target`,
-  `denied_by`, `repeats` and `message`.
+  `denied_by`, `repeats` and `message`. `violations=True` leaves files out
+  on Linux and costs nothing there.
 - `Run.poll()`, `wait(timeout)`, `await wait_async()`, `communicate()`,
   `kill()`, `violations()` and `receipt()`. Blocking calls release the
   interpreter lock.

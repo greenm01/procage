@@ -13,7 +13,11 @@ use crate::violation::{DeniedBy, Violation, ViolationKind};
 ///
 /// - Not granted: a literal rule on the denied path with the operation's
 ///   access (read, write or exec), the socket path for a denied connect,
-///   or wider signals for a denied signal.
+///   or wider signals for a denied signal. On Linux a directory is granted
+///   with what is in it, and removing or renaming a file, or making a
+///   directory or a link, takes the directory it is in: there the rule is a
+///   subpath, and the sentence says "and below". A literal rule there needs
+///   `fs-literal` accepted.
 /// - A hard-deny class: its waiver, except `secrets`, which yields none.
 /// - A protect or hide rule: leaving out that rule, when exactly one rule
 ///   of the policy covers the path.
@@ -28,8 +32,8 @@ use crate::violation::{DeniedBy, Violation, ViolationKind};
 /// The child chooses what it attempts, so it can provoke denials meant to
 /// draw an approval (a shell start-up file, a hook directory). Show the
 /// suggestion as it is ([`Suggestion`] displays as a sentence naming the
-/// path and the access) and treat a weakening one as such. On Linux only
-/// seccomp denials are reported, so file suggestions come from macOS.
+/// path and the access) and treat a weakening one as such. On Linux file
+/// denials are reported with `CageOptions::with_file_violations`.
 pub fn suggest(policy: &Policy, violation: &Violation) -> Option<Suggestion> {
     let path = violation
         .target
@@ -51,7 +55,7 @@ pub fn suggest(policy: &Policy, violation: &Violation) -> Option<Suggestion> {
             };
             Some(Suggestion::Allow(FsRule::new(
                 access,
-                FsTarget::Literal(path),
+                narrowest(path, access, &violation.operation)?,
             )))
         }
         DeniedBy::HardDeny(HardDenyClass::Secrets) => None,
@@ -60,6 +64,34 @@ pub fn suggest(policy: &Policy, violation: &Violation) -> Option<Suggestion> {
         DeniedBy::Hide => leave_out(policy, Access::Hide, &path?),
         _ => None,
     }
+}
+
+/// The narrowest target that allows `access` to `path` on this host: the
+/// path itself (a missing file is made at the spawn). Linux grants a
+/// directory only with what is in it, and the right to make a directory or
+/// a link, to remove or to rename is the directory's around it; the root
+/// directory is no answer to that.
+fn narrowest(path: AbsPath, access: Access, operation: &str) -> Option<FsTarget> {
+    if !cfg!(target_os = "linux") {
+        return Some(FsTarget::Literal(path));
+    }
+    let text = path.to_string();
+    let found = std::fs::metadata(&text).ok();
+    let changes_a_name = access == Access::Write
+        && [
+            "mkdir", "mknod", "link", "symlink", "rename", "rmdir", "unlink",
+        ]
+        .iter()
+        .any(|call| operation.starts_with(call));
+    if changes_a_name {
+        let dir = Path::new(&text).parent().filter(|d| *d != Path::new("/"))?;
+        return Some(FsTarget::Subpath(AbsPath::new(dir.to_str()?).ok()?));
+    }
+    Some(if found.is_some_and(|m| m.is_dir()) {
+        FsTarget::Subpath(path)
+    } else {
+        FsTarget::Literal(path)
+    })
 }
 
 /// Leaving out the one protect or hide rule that covers `path`, as written

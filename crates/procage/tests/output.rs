@@ -385,8 +385,16 @@ fn a_relative_program_is_resolved_once_where_the_run_starts() {
     let ws = workspace("once");
     let other = workspace("once-other");
     let me = std::env::current_exe().unwrap();
-    std::fs::copy(&me, ws.join("tool")).unwrap();
-    std::fs::copy(&me, other.join("tool")).unwrap();
+    // `cp` writes the program: a descriptor of this process would be copied
+    // into the children other tests fork meanwhile, and a program that is
+    // open for writing does not execute.
+    for dir in [&ws, &other] {
+        let cp = Command::new("/bin/cp")
+            .arg(&me)
+            .arg(dir.join("tool"))
+            .status();
+        assert!(cp.unwrap().success());
+    }
     let mut p = readonly(&ws);
     // Readable, and no exec rule: under `Exec::Never` only the spawned
     // program executes.

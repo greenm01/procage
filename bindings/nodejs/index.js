@@ -230,21 +230,21 @@ export class Policy {
   }
 }
 
-const CAGE_OPTIONS = ["violations", "relax", "acceptSpawnSnapshot", "allow", "policyInReceipt", "cgroup", "profileCache", "decide", "decideTimeoutMs", "decideLocal", "walkLimit", "linkExempt", "outputLimit"];
+const CAGE_OPTIONS = ["violations", "relax", "acceptSpawnSnapshot", "allow", "policyInReceipt", "cgroup", "profileCache", "fileViolations", "decide", "decidePath", "decideTimeoutMs", "decideLocal", "walkLimit", "linkExempt", "outputLimit"];
 const SPAWN_OPTIONS = ["shell", "cwd", "env", "grants", "stdin"];
 const RUN_OPTIONS = [
   ...SPAWN_OPTIONS.filter((k) => k !== "stdin"),
-  ...["input", "timeout", "signal", "encoding", "check", "decide", "decideTimeoutMs", "decideLocal"],
+  ...["input", "timeout", "signal", "encoding", "check", "decide", "decidePath", "decideTimeoutMs", "decideLocal"],
 ];
 
 /**
- * The native side's view of `decide`: asked with a token and the flow, it
+ * The native side's view of `decide` or `decidePath`: asked with a token and the question, it
  * answers through `native.decided`, never throws, and allows only `true`.
  */
 function asking(decide) {
-  return (token, flow) => {
+  return (token, question) => {
     Promise.resolve()
-      .then(() => decide(Object.freeze({ ...flow })))
+      .then(() => decide(Object.freeze({ ...question })))
       .then(
         (v) => native.decided(token, v === true, null),
         (e) => native.decided(token, false, String(e?.message ?? e)),
@@ -259,7 +259,8 @@ const strings = (record, f) => record && Object.fromEntries(Object.entries(recor
 export class Cage {
   #native;
   /**
-   * `violations` records what the sandbox denied. `relax` names
+   * `violations` records what the sandbox denied; on Linux `fileViolations`
+   * adds refused file accesses (about 5 µs for each open). `relax` names
    * relaxations to fit a host that cannot enforce everything;
    * `acceptSpawnSnapshot` accepts the Linux approximations taken at spawn;
    * `allow` accepts approximations by construct name (`exec-program`);
@@ -281,6 +282,12 @@ export class Cage {
    * offers it loopback and private addresses and `localhost` too, which are
    * otherwise refused unasked.
    *
+   * `decidePath(open)` is asked, on Linux, about an open the policy does not
+   * grant, while the open waits; `open` is `{ path, access, creates, run }`.
+   * `true` in time gives the run the file; asked once per path and access in
+   * a run. What a rule or a hard-deny class denies is never asked about.
+   * Where it cannot work (macOS, no seccomp listener) the cage throws.
+   *
    * `walkLimit` is how many entries of the writable trees a run may visit to
    * find the files it must protect (1 000 000). `linkExempt` lists trees whose
    * protected files may have another name (a hard link), such as a clone's
@@ -291,6 +298,7 @@ export class Cage {
     known(options, CAGE_OPTIONS, "cage");
     const {
       violations = false,
+      fileViolations = false,
       relax = [],
       acceptSpawnSnapshot = false,
       allow = [],
@@ -298,13 +306,16 @@ export class Cage {
       cgroup,
       profileCache,
       decide,
+      decidePath,
       decideTimeoutMs = 30_000,
       decideLocal = false,
       walkLimit,
       linkExempt = [],
       outputLimit,
     } = options;
-    if (decide != null && typeof decide !== "function") throw new TypeError("decide is a function");
+    for (const [name, value] of Object.entries({ decide, decidePath })) {
+      if (value != null && typeof value !== "function") throw new TypeError(`${name} is a function`);
+    }
     if (!(Number.isFinite(decideTimeoutMs) && decideTimeoutMs > 0)) {
       throw new RangeError("decideTimeoutMs is a positive number of milliseconds");
     }
@@ -317,8 +328,9 @@ export class Cage {
       () =>
         new native.Cage(
           policy.handle,
-          { violations, relax, acceptSpawnSnapshot, allow, policyInReceipt, cgroup: cgroup == null ? undefined : pathOf(cgroup), profileCache: profileCache == null ? undefined : pathOf(profileCache), decideTimeoutMs, decideLocal, walkLimit, linkExempt: Array.from(linkExempt, pathOf), outputLimit },
+          { violations, fileViolations, relax, acceptSpawnSnapshot, allow, policyInReceipt, cgroup: cgroup == null ? undefined : pathOf(cgroup), profileCache: profileCache == null ? undefined : pathOf(profileCache), decideTimeoutMs, decideLocal, walkLimit, linkExempt: Array.from(linkExempt, pathOf), outputLimit },
           decide == null ? undefined : asking(decide),
+          decidePath == null ? undefined : asking(decidePath),
         ),
     );
   }
@@ -606,19 +618,19 @@ export function suggest(policy, violation) {
  * standard input; `timeout` (milliseconds) ends the run and rejects with
  * `TimeoutError`; an aborted `signal` ends it and rejects with the
  * signal's reason; `check: true` rejects with `ExitError` on a non-zero
- * exit. With a policy, `decide`, `decideTimeoutMs` and `decideLocal` go to
+ * exit. With a policy, `decide`, `decidePath`, `decideTimeoutMs` and `decideLocal` go to
  * its cage.
  * Resolves to `{ command, exitCode, signal, stdout, stderr, violations,
  * receipt, truncated }`.
  */
 export async function run(policyOrCage, command, options = {}) {
   known(options, RUN_OPTIONS, "run");
-  const { input, timeout, signal, encoding = "utf8", check = false, decide, decideTimeoutMs, decideLocal, ...spawn } = options;
+  const { input, timeout, signal, encoding = "utf8", check = false, decide, decidePath, decideTimeoutMs, decideLocal, ...spawn } = options;
   signal?.throwIfAborted();
-  const deciding = [decide, decideTimeoutMs, decideLocal].some((v) => v !== undefined);
-  if (deciding && policyOrCage instanceof Cage) throw new TypeError("decide is given to the Cage, not to run() with one");
+  const deciding = [decide, decidePath, decideTimeoutMs, decideLocal].some((v) => v !== undefined);
+  if (deciding && policyOrCage instanceof Cage) throw new TypeError("a decider is given to the Cage, not to run() with one");
   const cage =
-    policyOrCage instanceof Cage ? policyOrCage : new Cage(policyOrCage, deciding ? { decide, decideTimeoutMs, decideLocal } : {});
+    policyOrCage instanceof Cage ? policyOrCage : new Cage(policyOrCage, deciding ? { decide, decidePath, decideTimeoutMs, decideLocal } : {});
   if (cage.newPty) {
     throw new UnsupportedError(
       "run() collects the output of pipes; a policy with a terminal of the run's own runs with cage.spawn and run.pty",

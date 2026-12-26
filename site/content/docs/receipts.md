@@ -33,7 +33,8 @@ std::fs::write("/var/log/my-harness/run-42.receipt.json", out.receipt.to_json())
 | `enforced_as_written` | `true` only when all three lists are empty |
 | `egress_decider` | `true` when the run's proxy asked the caller's [decider](@/docs/proxy.md#deciding-each-flow) about flows its allowlist does not allow |
 | `egress_decider_local` | `true` when that decider was also offered [loopback and private addresses](@/docs/proxy.md#deciding-local-addresses) |
-| `violations` | The record's coverage (`off`, `observed`, `system-calls`, `unavailable`), whether it was complete, and the count (absent when nothing was observed) |
+| `path_decider` | `true` when the caller's [path decider](@/docs/violations.md#deciding-an-open) was asked about opens the policy does not grant |
+| `violations` | The record's coverage (`off`, `observed`, `system-calls`, `system-calls-and-files`, `unavailable`), whether it was complete, and the count (absent when nothing was observed) |
 | `exit` | The exit code or signal, and whether the caller ended the run (`Child::kill`) |
 | `audit` | The [audits](@/docs/audits.md)' mode, finding counts and completeness; their paths only with the policy included |
 | `grants`, `procage` | The grant names bound for this run, and the procage version |

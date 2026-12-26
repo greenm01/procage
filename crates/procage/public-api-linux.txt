@@ -302,6 +302,7 @@ impl core::panic::unwind_safe::UnwindSafe for procage::receipt::ReceiptBackend
 pub procage::receipt::ReceiptCoverage::Observed
 pub procage::receipt::ReceiptCoverage::Off
 pub procage::receipt::ReceiptCoverage::SystemCalls
+pub procage::receipt::ReceiptCoverage::SystemCallsAndFiles
 pub procage::receipt::ReceiptCoverage::Unavailable
 pub procage::receipt::ReceiptCoverage::Unsupported
 impl core::clone::Clone for procage::receipt::ReceiptCoverage
@@ -381,6 +382,7 @@ pub procage::receipt::Receipt::enforced_as_written: bool
 pub procage::receipt::Receipt::exit: procage::receipt::ReceiptExit
 pub procage::receipt::Receipt::grants: alloc::vec::Vec<alloc::string::String>
 pub procage::receipt::Receipt::limits: procage_policy::policy::Rlimits
+pub procage::receipt::Receipt::path_decider: bool
 pub procage::receipt::Receipt::policy: core::option::Option<procage_policy::policy::Policy>
 pub procage::receipt::Receipt::policy_digest: alloc::string::String
 pub procage::receipt::Receipt::preset: core::option::Option<procage_policy::policy::PresetTag>
@@ -605,6 +607,7 @@ pub procage::violation::Coverage::NotObserved
 pub procage::violation::Coverage::Observed
 pub procage::violation::Coverage::Off
 pub procage::violation::Coverage::SystemCalls
+pub procage::violation::Coverage::SystemCallsAndFiles
 pub procage::violation::Coverage::Unavailable(alloc::string::String)
 impl core::clone::Clone for procage::violation::Coverage
 pub fn procage::violation::Coverage::clone(&self) -> Self
@@ -817,6 +820,7 @@ pub procage::Coverage::NotObserved
 pub procage::Coverage::Observed
 pub procage::Coverage::Off
 pub procage::Coverage::SystemCalls
+pub procage::Coverage::SystemCallsAndFiles
 pub procage::Coverage::Unavailable(alloc::string::String)
 impl core::clone::Clone for procage::violation::Coverage
 pub fn procage::violation::Coverage::clone(&self) -> Self
@@ -971,6 +975,34 @@ impl core::marker::Unpin for procage::audit::LinkAudit
 impl core::marker::UnsafeUnpin for procage::audit::LinkAudit
 impl core::panic::unwind_safe::RefUnwindSafe for procage::audit::LinkAudit
 impl core::panic::unwind_safe::UnwindSafe for procage::audit::LinkAudit
+#[non_exhaustive] pub enum procage::PathAccess
+pub procage::PathAccess::Read
+pub procage::PathAccess::ReadWrite
+pub procage::PathAccess::Write
+impl procage::PathAccess
+pub fn procage::PathAccess::as_str(self) -> &'static str
+impl core::clone::Clone for procage::PathAccess
+pub fn procage::PathAccess::clone(&self) -> Self
+impl core::cmp::Eq for procage::PathAccess
+impl core::cmp::PartialEq for procage::PathAccess
+pub fn procage::PathAccess::eq(&self, &Self) -> bool
+impl core::fmt::Debug for procage::PathAccess
+pub fn procage::PathAccess::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for procage::PathAccess
+pub fn procage::PathAccess::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for procage::PathAccess
+pub fn procage::PathAccess::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for procage::PathAccess
+impl core::marker::StructuralPartialEq for procage::PathAccess
+impl core::marker::Forget for procage::PathAccess
+impl core::marker::Freeze for procage::PathAccess
+impl core::marker::Move for procage::PathAccess
+impl core::marker::Send for procage::PathAccess
+impl core::marker::Sync for procage::PathAccess
+impl core::marker::Unpin for procage::PathAccess
+impl core::marker::UnsafeUnpin for procage::PathAccess
+impl core::panic::unwind_safe::RefUnwindSafe for procage::PathAccess
+impl core::panic::unwind_safe::UnwindSafe for procage::PathAccess
 #[non_exhaustive] pub enum procage::ReceiptBackend
 pub procage::ReceiptBackend::Linux
 pub procage::ReceiptBackend::Linux::errata: u32
@@ -1008,6 +1040,7 @@ impl core::panic::unwind_safe::UnwindSafe for procage::receipt::ReceiptBackend
 pub procage::ReceiptCoverage::Observed
 pub procage::ReceiptCoverage::Off
 pub procage::ReceiptCoverage::SystemCalls
+pub procage::ReceiptCoverage::SystemCallsAndFiles
 pub procage::ReceiptCoverage::Unavailable
 pub procage::ReceiptCoverage::Unsupported
 impl core::clone::Clone for procage::receipt::ReceiptCoverage
@@ -1352,12 +1385,14 @@ impl core::panic::unwind_safe::UnwindSafe for procage::Cage
 pub struct procage::CageOptions
 impl procage::CageOptions
 pub fn procage::CageOptions::lower_options(&self) -> &procage_policy::lower::LowerOptions
+pub fn procage::CageOptions::with_file_violations(self) -> Self
 pub fn procage::CageOptions::with_handoff_audit(self) -> Self
 pub fn procage::CageOptions::with_link_audit(self, procage::audit::LinkAudit) -> Self
 pub fn procage::CageOptions::with_link_exemption(self, impl core::convert::AsRef<std::path::Path>) -> Self
 pub fn procage::CageOptions::with_local_decisions(self) -> Self
 pub fn procage::CageOptions::with_lower(self, procage_policy::lower::LowerOptions) -> Self
 pub fn procage::CageOptions::with_output_limit(self, usize) -> Self
+pub fn procage::CageOptions::with_path_decider(self, impl procage::DecidePath) -> Self
 pub fn procage::CageOptions::with_policy_in_receipt(self) -> Self
 pub fn procage::CageOptions::with_profile_cache(self, impl core::convert::AsRef<std::path::Path>) -> Self
 pub fn procage::CageOptions::with_proxy_decider(self, impl procage_proxy::decide::Decide) -> Self
@@ -1501,6 +1536,32 @@ impl core::marker::Unpin for procage::Output
 impl core::marker::UnsafeUnpin for procage::Output
 impl core::panic::unwind_safe::RefUnwindSafe for procage::Output
 impl core::panic::unwind_safe::UnwindSafe for procage::Output
+#[non_exhaustive] pub struct procage::PathRequest
+pub procage::PathRequest::access: procage::PathAccess
+pub procage::PathRequest::creates: bool
+pub procage::PathRequest::path: std::path::PathBuf
+pub procage::PathRequest::run: u32
+impl procage::PathRequest
+pub fn procage::PathRequest::new(impl core::convert::Into<std::path::PathBuf>, procage::PathAccess, bool, u32) -> Self
+impl core::clone::Clone for procage::PathRequest
+pub fn procage::PathRequest::clone(&self) -> Self
+impl core::cmp::Eq for procage::PathRequest
+impl core::cmp::PartialEq for procage::PathRequest
+pub fn procage::PathRequest::eq(&self, &Self) -> bool
+impl core::fmt::Debug for procage::PathRequest
+pub fn procage::PathRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for procage::PathRequest
+pub fn procage::PathRequest::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for procage::PathRequest
+impl core::marker::Forget for procage::PathRequest
+impl core::marker::Freeze for procage::PathRequest
+impl core::marker::Move for procage::PathRequest
+impl core::marker::Send for procage::PathRequest
+impl core::marker::Sync for procage::PathRequest
+impl core::marker::Unpin for procage::PathRequest
+impl core::marker::UnsafeUnpin for procage::PathRequest
+impl core::panic::unwind_safe::RefUnwindSafe for procage::PathRequest
+impl core::panic::unwind_safe::UnwindSafe for procage::PathRequest
 pub struct procage::Pty
 impl procage::Pty
 pub fn procage::Pty::device(&self) -> &std::path::Path
@@ -1544,6 +1605,7 @@ pub procage::Receipt::enforced_as_written: bool
 pub procage::Receipt::exit: procage::receipt::ReceiptExit
 pub procage::Receipt::grants: alloc::vec::Vec<alloc::string::String>
 pub procage::Receipt::limits: procage_policy::policy::Rlimits
+pub procage::Receipt::path_decider: bool
 pub procage::Receipt::policy: core::option::Option<procage_policy::policy::Policy>
 pub procage::Receipt::policy_digest: alloc::string::String
 pub procage::Receipt::preset: core::option::Option<procage_policy::policy::PresetTag>
@@ -1860,6 +1922,10 @@ impl core::marker::Unpin for procage::violation::Violations
 impl core::marker::UnsafeUnpin for procage::violation::Violations
 impl core::panic::unwind_safe::RefUnwindSafe for procage::violation::Violations
 impl core::panic::unwind_safe::UnwindSafe for procage::violation::Violations
+pub trait procage::DecidePath: core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + core::panic::unwind_safe::UnwindSafe + 'static
+pub fn procage::DecidePath::decide(&self, &procage::PathRequest) -> core::result::Result<bool, alloc::string::String>
+impl<F> procage::DecidePath for F where F: core::ops::function::Fn(&procage::PathRequest) -> bool + core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + core::panic::unwind_safe::UnwindSafe + 'static
+pub fn F::decide(&self, &procage::PathRequest) -> core::result::Result<bool, alloc::string::String>
 pub fn procage::base_revision(procage_policy::policy::Base, procage_policy::base::BaseSystem) -> core::option::Option<alloc::string::String>
 pub fn procage::end_session(u32)
 pub fn procage::policy_digest(&procage_policy::policy::Policy) -> alloc::string::String

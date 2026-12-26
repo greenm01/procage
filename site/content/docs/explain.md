@@ -33,12 +33,12 @@ if let Some(remedy) = answer.remedy {
 | `write` | proven | proven | proven |
 | `exec` | proven | proven | proven |
 
-`read` is opening a file for reading, `write` opening an existing file for writing, `exec` executing a file. Under `Exec::Never` and `Exec::Program` the question is whether the running child may execute the file: every file answers denied, since each spawn allows only its own program, which is not known before the spawn. Any other operation answers `NotModelled`, and so does a rule the evaluator cannot read for the operation asked; neither is ever a guess.
+`read` is opening a file for reading, `write` opening an existing file for writing, `exec` executing a file. For a directory `read` is listing it and, on Linux, `write` making a file in it. On tier T2 a directory around a hidden path is granted entry by entry, so its own listing may answer `NotModelled`. Under `Exec::Never` and `Exec::Program` the question is whether the running child may execute the file: every file answers denied, since each spawn allows only its own program, which is not known before the spawn. Any other operation answers `NotModelled`, and so does a rule the evaluator cannot read for the operation asked; neither is ever a guess.
 
 ## What an answer holds
 
 - `decision`: `Allowed`, `Denied` or `NotModelled`.
-- `by`: the deciding rule: a file rule of the policy (an allow, a protect or a hide rule), a grant, a hard-deny class, the base (with its revision), the raw layer, a setting, or the default deny. On Linux, `Unhandled` means Landlock does not handle the right (`Exec::Any`).
+- `by`: the deciding rule: a file rule of the policy (an allow, a protect or a hide rule), a grant, a hard-deny class, the base (with its revision), the raw layer, a setting, or the default deny. On Linux under `Exec::Any` a program needs only to be readable, so there the read rule decides `exec`.
 - `caveat`: set when the answer holds only for what existed at spawn: on tier T1 the class covers are mounted over the paths found then; on tier T2 the tree around a hidden path is granted entry by entry as listed then.
 - `remedy`: for a denial, the narrowest change that allows it: a literal rule for the path, a waiver when a hard-deny class decides, or removing the deciding protect or hide rule (up to three, in order). It is confirmed by lowering the changed policy, names any approximation it needs, and carries its `diff`: everything else it allows.
 

@@ -638,7 +638,6 @@ fn decider(d: &Decider) -> Value {
         }
         Decider::Setting(name) => json!({ "kind": "setting", "name": name }),
         Decider::Layer => json!({ "kind": "layer" }),
-        Decider::Unhandled => json!({ "kind": "unhandled" }),
         Decider::Default => json!({ "kind": "default" }),
         _ => Value::Null,
     }

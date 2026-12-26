@@ -36,6 +36,22 @@ class Flow:
     def run(self) -> int:
         """The run: its first process's id (`Run.pid`)."""
 
+class PathRequest:
+    """One open the policy does not grant, as `Cage(decide_path=...)` sees
+    it."""
+
+    @property
+    def path(self) -> pathlib.Path:
+        """The file's real path: absolute, every symbolic link resolved."""
+    @property
+    def access(self) -> Literal["read", "write", "read-write"]: ...
+    @property
+    def creates(self) -> bool:
+        """Whether the open would make the file."""
+    @property
+    def run(self) -> int:
+        """The run: its first process's id (`Run.pid`)."""
+
 class Policy:
     @staticmethod
     def preset(name: str, workspace: str | os.PathLike[str] | None = None) -> Policy: ...
@@ -86,7 +102,9 @@ class Cage:
         policy_in_receipt: bool = False,
         cgroup: str | os.PathLike[str] | None = None,
         profile_cache: str | os.PathLike[str] | None = None,
+        file_violations: bool = False,
         decide: Callable[[Flow], object] | None = None,
+        decide_path: Callable[[PathRequest], object] | None = None,
         decide_timeout: float = 30.0,
         decide_local: bool = False,
         walk_limit: int | None = None,

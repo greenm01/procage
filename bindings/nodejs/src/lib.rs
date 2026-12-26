@@ -241,7 +241,9 @@ pub struct CageOptionsJs {
     pub cgroup: Option<String>,
     /// macOS: the directory compiled policies are kept in.
     pub profile_cache: Option<String>,
-    /// How long the decider may take, in milliseconds (30 000).
+    /// Record refused file accesses on Linux too.
+    pub file_violations: Option<bool>,
+    /// How long a decider may take, in milliseconds (30 000).
     pub decide_timeout_ms: Option<f64>,
     /// Offer the decider loopback and private addresses too.
     pub decide_local: Option<bool>,
@@ -268,9 +270,23 @@ pub struct FlowJs {
     pub run: u32,
 }
 
-/// The JavaScript module's wrapper of the caller's `decide`: it is given a
-/// token and the flow and answers through [`decided`] with that token.
-type Ask = ThreadsafeFunction<(u32, FlowJs), (), FnArgs<(u32, FlowJs)>, Status, false, true>;
+/// An open the policy does not grant, offered to the cage's path decider.
+#[napi(object)]
+pub struct PathRequestJs {
+    /// The real path.
+    pub path: String,
+    /// `read`, `write` or `read-write`.
+    pub access: String,
+    /// Whether the open would make the file.
+    pub creates: bool,
+    /// The run's id (its process id).
+    pub run: u32,
+}
+
+/// The JavaScript module's wrapper of the caller's `decide` or `decidePath`:
+/// it is given a token and the question and answers through [`decided`] with
+/// that token.
+type Ask<T> = ThreadsafeFunction<(u32, T), (), FnArgs<(u32, T)>, Status, false, true>;
 
 /// An answer: allowed or not, or why there is none.
 type Answer = std::result::Result<bool, String>;
@@ -282,20 +298,68 @@ static TOKEN: AtomicU32 = AtomicU32::new(0);
 /// At most this many decisions of one cage wait for JavaScript at once.
 const MAX_PENDING_DECISIONS: usize = 64;
 
-/// The caller's decider: the proxy thread queues the flow on the event loop
-/// and waits for the answer, at most `timeout`; anything but `true` in time
+/// A decider of the caller's: the asking thread queues the question (a `T`)
+/// on the event loop and waits for the answer, at most `timeout`; anything but `true` in time
 /// denies. The function is weak: it never keeps the process alive.
-struct JsDecider {
-    ask: Ask,
+struct JsDecider<T>
+where
+    T: 'static,
+    FnArgs<(u32, T)>: napi::bindgen_prelude::JsValuesTupleIntoVec,
+{
+    ask: Ask<T>,
     timeout: Duration,
     pending: AtomicUsize,
 }
 
-impl std::panic::RefUnwindSafe for JsDecider {}
-impl std::panic::UnwindSafe for JsDecider {}
+impl<T> std::panic::RefUnwindSafe for JsDecider<T> where
+    FnArgs<(u32, T)>: napi::bindgen_prelude::JsValuesTupleIntoVec
+{
+}
+impl<T> std::panic::UnwindSafe for JsDecider<T> where
+    FnArgs<(u32, T)>: napi::bindgen_prelude::JsValuesTupleIntoVec
+{
+}
 
-impl procage::proxy::Decide for JsDecider {
+impl procage::proxy::Decide for JsDecider<FlowJs> {
     fn decide(&self, flow: &procage::proxy::Flow) -> Answer {
+        self.answer(FlowJs {
+            host: flow.host.clone(),
+            port: flow.port,
+            protocol: flow.protocol.to_string(),
+            run: flow.run,
+        })
+    }
+}
+
+impl procage::DecidePath for JsDecider<PathRequestJs> {
+    fn decide(&self, request: &procage::PathRequest) -> Answer {
+        // A name JavaScript cannot spell would be shown as another one.
+        let Some(path) = request.path.to_str() else {
+            return Err("the path is not UTF-8".into());
+        };
+        self.answer(PathRequestJs {
+            path: path.into(),
+            access: request.access.to_string(),
+            creates: request.creates,
+            run: request.run,
+        })
+    }
+}
+
+impl<T> JsDecider<T>
+where
+    T: 'static,
+    FnArgs<(u32, T)>: napi::bindgen_prelude::JsValuesTupleIntoVec,
+{
+    fn new(ask: Ask<T>, timeout: Duration) -> Self {
+        JsDecider {
+            ask,
+            timeout,
+            pending: AtomicUsize::new(0),
+        }
+    }
+
+    fn answer(&self, question: T) -> Answer {
         if self.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_DECISIONS {
             self.pending.fetch_sub(1, Ordering::AcqRel);
             return Err("too many pending decisions".into());
@@ -303,15 +367,9 @@ impl procage::proxy::Decide for JsDecider {
         let token = TOKEN.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         lock(&WAITING).insert(token, tx);
-        let flow = FlowJs {
-            host: flow.host.clone(),
-            port: flow.port,
-            protocol: flow.protocol.to_string(),
-            run: flow.run,
-        };
         let answer = if self
             .ask
-            .call((token, flow), ThreadsafeFunctionCallMode::NonBlocking)
+            .call((token, question), ThreadsafeFunctionCallMode::NonBlocking)
             == Status::Ok
         {
             match rx.recv_timeout(self.timeout) {
@@ -380,13 +438,15 @@ fn bound(grants: Option<HashMap<String, String>>) -> SpawnArgs<'static> {
 impl Cage {
     /// Lowers `policy` for this host; a gap throws with the options that
     /// would accept it.
-    /// `decide` is the module's wrapper of the caller's decider, asked with
-    /// a token and a flow and answered through `decided`.
+    /// `decide` and `decide_path` are the module's wrappers of the caller's
+    /// deciders, asked with a token and a flow or an open and answered
+    /// through `decided`.
     #[napi(constructor)]
     pub fn new(
         policy: &Policy,
         options: Option<CageOptionsJs>,
         decide: Option<Function<'_, FnArgs<(u32, FlowJs)>, ()>>,
+        decide_path: Option<Function<'_, FnArgs<(u32, PathRequestJs)>, ()>>,
     ) -> Result<Self> {
         let o = options.unwrap_or(CageOptionsJs {
             violations: None,
@@ -396,6 +456,7 @@ impl Cage {
             policy_in_receipt: None,
             cgroup: None,
             profile_cache: None,
+            file_violations: None,
             decide_timeout_ms: None,
             decide_local: None,
             walk_limit: None,
@@ -417,30 +478,37 @@ impl Cage {
         if o.violations.unwrap_or(false) {
             options = options.with_violations();
         }
+        if o.file_violations.unwrap_or(false) {
+            options = options.with_file_violations();
+        }
         if let Some(dir) = &o.profile_cache {
             options = options.with_profile_cache(dir);
         }
         if o.policy_in_receipt.unwrap_or(false) {
             options = options.with_policy_in_receipt();
         }
+        let ms = o.decide_timeout_ms.unwrap_or(30_000.0);
+        let timeout = Duration::try_from_secs_f64(ms / 1000.0)
+            .ok()
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| {
+                Error::new(Status::InvalidArg, "decideTimeoutMs is a positive number")
+            })?;
         if let Some(decide) = decide {
-            let ms = o.decide_timeout_ms.unwrap_or(30_000.0);
-            if !(ms.is_finite() && ms > 0.0) {
-                return Err(Error::new(
-                    Status::InvalidArg,
-                    "decideTimeoutMs is a positive number",
-                ));
-            }
             let ask = decide
                 .build_threadsafe_function::<(u32, FlowJs)>()
                 .weak::<true>()
                 .callee_handled::<false>()
                 .build_callback(|ctx| Ok(FnArgs::from(ctx.value)))?;
-            options = options.with_proxy_decider(JsDecider {
-                ask,
-                timeout: Duration::from_secs_f64(ms / 1000.0),
-                pending: AtomicUsize::new(0),
-            });
+            options = options.with_proxy_decider(JsDecider::new(ask, timeout));
+        }
+        if let Some(decide) = decide_path {
+            let ask = decide
+                .build_threadsafe_function::<(u32, PathRequestJs)>()
+                .weak::<true>()
+                .callee_handled::<false>()
+                .build_callback(|ctx| Ok(FnArgs::from(ctx.value)))?;
+            options = options.with_path_decider(JsDecider::new(ask, timeout));
         }
         if o.decide_local.unwrap_or(false) {
             options = options.with_local_decisions();

@@ -333,6 +333,33 @@ fn a_refusal_reaches_a_client_that_is_sending() {
     }
 }
 
+/// A refused client's answer comes after the report: a run that ends with it
+/// leaves a full record.
+#[test]
+fn a_refusal_is_reported_before_the_client_knows() {
+    let reported = Arc::new(AtomicUsize::new(0));
+    let (http, socks) = (
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+    );
+    let ports = [&http, &socks].map(|l| l.local_addr().unwrap().port());
+    let count = reported.clone();
+    let _run = Proxy::new(Allowlist::new(["allowed.test"]).unwrap())
+        .serve(
+            vec![(Protocol::Http, http), (Protocol::Socks5, socks)],
+            move |_| {
+                std::thread::sleep(Duration::from_millis(50));
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+    let head = http_connect(&mut connect(ports[0]), "other.test:443");
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert_eq!(reported.load(Ordering::SeqCst), 1);
+    assert_eq!(socks_domain(&mut connect(ports[1]), b"other.test", 443), 2);
+    assert_eq!(reported.load(Ordering::SeqCst), 2);
+}
+
 /// A slot is given back after a panic of the caller's `on_refusal`, and a
 /// client that sends its request byte by byte loses its slot in time.
 #[test]

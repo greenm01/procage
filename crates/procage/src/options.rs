@@ -17,6 +17,9 @@ use procage_policy::Tier;
 pub struct CageOptions {
     pub(crate) lower: LowerOptions,
     pub(crate) violations: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) file_violations: bool,
+    pub(crate) path_decider: Option<crate::path_decider::PathDecider>,
     pub(crate) policy_in_receipt: bool,
     pub(crate) link_audit: crate::LinkAudit,
     pub(crate) link_exempt: Vec<PathBuf>,
@@ -86,6 +89,8 @@ impl Default for CageOptions {
         Self {
             lower: LowerOptions::default(),
             violations: false,
+            file_violations: false,
+            path_decider: None,
             policy_in_receipt: false,
             link_audit: crate::LinkAudit::Refuse,
             link_exempt: Vec::new(),
@@ -146,9 +151,61 @@ impl CageOptions {
     /// supervisor thread that answers every system call the seccomp filter
     /// refuses with `EPERM` and records it; Landlock's file, network and
     /// signal denials are not reported (only the privileged audit subsystem
-    /// sees them).
+    /// sees them); [`with_file_violations`](Self::with_file_violations) adds
+    /// the files.
     pub fn with_violations(mut self) -> Self {
         self.violations = true;
+        self
+    }
+
+    /// These options with violation reporting that covers files on Linux
+    /// too. The kernel reports no refused file there, so the run's
+    /// supervisor looks at each call that opens or executes a file or
+    /// changes a name, works out from the path whether the policy allows
+    /// it, and lets the kernel decide: the record is for people (and
+    /// [`suggest`](crate::suggest)), never evidence. Every such call takes
+    /// some 5 µs longer (about 30 before Linux 6.6), which a build that opens
+    /// many files feels; leave it off where nobody reads the record. Where
+    /// the caller cannot supervise its children the record covers system
+    /// calls only and its [`Coverage`](crate::Coverage) says so. On macOS
+    /// this is [`with_violations`](Self::with_violations).
+    pub fn with_file_violations(mut self) -> Self {
+        self.violations = true;
+        self.file_violations = true;
+        self
+    }
+
+    /// These options with `decider` answering, on Linux, each open of a run
+    /// that the policy does not grant: the open waits, and on a yes the run
+    /// gets the file, without a new run and without a rule for the next one.
+    /// It is asked once per path and access in a run.
+    ///
+    /// Asked are only opens of ordinary files (made or found), and of
+    /// directories to list, that nothing in the policy grants and the
+    /// caller itself could open. What a rule or a hard-deny class denies
+    /// stays denied unasked, and so do executing a file, removing, renaming
+    /// or linking one, making a directory, and writing a file that has
+    /// another name (a hard link). A decision that fails refuses the open.
+    /// Needs Linux 5.14 and a caller that can supervise its children, else
+    /// [`Unsupported::Setting`](crate::Unsupported::Setting); macOS has no
+    /// way to hold an open, so there it is unsupported too. `Cage::exec`
+    /// asks nothing, and refuses. The receipt says when a decider was in
+    /// use.
+    ///
+    /// ```no_run
+    /// use procage::{Cage, CageOptions, PathRequest};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let policy = procage::policy::Policy::default();
+    /// let options = CageOptions::default()
+    ///     .with_path_decider(|open: &PathRequest| open.path.starts_with("/srv/shared"));
+    /// let cage = Cage::with_options(&policy, &options)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_path_decider(mut self, decider: impl crate::DecidePath) -> Self {
+        self.path_decider = Some(crate::path_decider::PathDecider(std::sync::Arc::new(
+            decider,
+        )));
         self
     }
 

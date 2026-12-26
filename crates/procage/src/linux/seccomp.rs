@@ -297,13 +297,16 @@ pub(crate) const RET_ENOSYS: u32 = RET_ERRNO | libc::ENOSYS as u32;
 /// numbers, [`allowed_numbers`]) the calls the denies let through pass
 /// only when listed; every other returns `ENOSYS`, or with `notify` goes
 /// to the supervisor, which answers `ENOSYS`. Without, a call above the
-/// newest known number returns `ENOSYS`. Fails with the name of a syscall
-/// that has no number.
+/// newest known number returns `ENOSYS`. The calls in `observed` that no
+/// deny refuses go to the supervisor, which looks at them (each must be
+/// listed in `allowed`). Fails with the name of a syscall that has no
+/// number.
 pub(crate) fn build(
     rules: &[SeccompRule],
     allowed: Option<&[u32]>,
     arch: &Arch,
     notify: bool,
+    observed: &[u32],
 ) -> Result<Vec<Insn>, String> {
     let mut prog = prologue(arch);
     for rule in rules {
@@ -319,6 +322,10 @@ pub(crate) fn build(
         prog.extend(body);
     }
     prog.push(ld(NR));
+    for &nr in observed {
+        prog.push(insn(JEQ_K, 0, 1, nr));
+        prog.push(ret(libc::SECCOMP_RET_USER_NOTIF));
+    }
     match allowed {
         Some(allowed) => {
             prog.extend(allow_tree(allowed));
@@ -417,7 +424,7 @@ mod tests {
             rule(Syscall::Clone, Condition::CloneNewNamespace),
             SeccompRule::new(Syscall::Clone3, Condition::Always, Action::Enosys, None),
         ];
-        let prog = build(&rules, None, &NATIVE, false).unwrap();
+        let prog = build(&rules, None, &NATIVE, false, &[]).unwrap();
         let v = |s: Syscall, args: [u64; 6]| run(&prog, &call(s, args));
         assert_eq!(v(Syscall::Ptrace, [0; 6]), EPERM);
         assert_eq!(
@@ -448,7 +455,7 @@ mod tests {
             Syscall::Openat,
             Condition::TruncWithoutWrite { flags_arg: 2 },
         )];
-        let prog = build(&rules, None, &NATIVE, false).unwrap();
+        let prog = build(&rules, None, &NATIVE, false, &[]).unwrap();
         let v = |flags: i32| {
             let flags = u64::from(flags as u32);
             run(&prog, &call(Syscall::Openat, [0, 0, flags, 0, 0, 0]))
@@ -474,7 +481,7 @@ mod tests {
                 Condition::SocketFamilyExcept(vec![AF_UNIX]),
             ),
         ];
-        let prog = build(&rules, None, &NATIVE, false).unwrap();
+        let prog = build(&rules, None, &NATIVE, false, &[]).unwrap();
         let v = |s: Syscall, args: [u64; 6]| run(&prog, &call(s, args));
         assert_eq!(v(Syscall::Clone, [0x11, 0, 0, 0, 0, 0]), EPERM);
         assert_eq!(
@@ -508,7 +515,7 @@ mod tests {
         let protocols = [0u64, 1, 6, 17, 132, 262, 6 | (1 << 32)];
         for unix in [false, true] {
             let r = rule(Syscall::Socket, Condition::SocketNotTcp { unix });
-            let prog = build(std::slice::from_ref(&r), None, &NATIVE, false).unwrap();
+            let prog = build(std::slice::from_ref(&r), None, &NATIVE, false, &[]).unwrap();
             let mut allowed = 0;
             for &f in &families {
                 for &k in &kinds {
@@ -523,7 +530,7 @@ mod tests {
             assert!(allowed > 0);
         }
         let r = rule(Syscall::Fcntl, Condition::FileOwnerGroup);
-        let prog = build(std::slice::from_ref(&r), None, &NATIVE, false).unwrap();
+        let prog = build(std::slice::from_ref(&r), None, &NATIVE, false, &[]).unwrap();
         // 9 is `F_GETOWN`.
         for command in [F_SETOWN, 4, 9] {
             for owner in [0i32, 1, i32::MAX, -1, -4242, i32::MIN] {
@@ -543,7 +550,7 @@ mod tests {
             (Syscall::Sendmmsg, 3),
         ] {
             let r = rule(syscall.clone(), Condition::FlagsAny { arg: n, mask });
-            let prog = build(std::slice::from_ref(&r), None, &NATIVE, false).unwrap();
+            let prog = build(std::slice::from_ref(&r), None, &NATIVE, false, &[]).unwrap();
             for flags in [
                 0u64,
                 0x40,
@@ -562,7 +569,7 @@ mod tests {
 
     #[test]
     fn a_foreign_architecture_is_killed() {
-        let prog = build(&[], None, &NATIVE, false).unwrap();
+        let prog = build(&[], None, &NATIVE, false, &[]).unwrap();
         let mut data = call(Syscall::Kill, [0; 6]);
         assert_eq!(run(&prog, &data), RET_ALLOW);
         data.arch = 0x4000_0003; // i386
@@ -571,7 +578,7 @@ mod tests {
 
     #[test]
     fn x32_calls_are_killed_where_they_exist() {
-        let prog = build(&[], None, &NATIVE, false).unwrap();
+        let prog = build(&[], None, &NATIVE, false, &[]).unwrap();
         let data = Data {
             nr: X32_BIT | 39,
             arch: NATIVE.audit,
@@ -595,7 +602,7 @@ mod tests {
 
     #[test]
     fn an_x86_64_filter_kills_x32_and_i386_calls() {
-        let prog = build(&[], None, &X86_64, false).unwrap();
+        let prog = build(&[], None, &X86_64, false, &[]).unwrap();
         let x32 = Data {
             nr: X32_BIT | 39,
             arch: X86_64.audit,
@@ -667,8 +674,8 @@ mod tests {
     fn notifying_changes_only_eperm_verdicts() {
         let mut replaced = 0;
         for rules in varied_plans() {
-            let plain = build(&rules, None, &NATIVE, false).unwrap();
-            let notify = build(&rules, None, &NATIVE, true).unwrap();
+            let plain = build(&rules, None, &NATIVE, false, &[]).unwrap();
+            let notify = build(&rules, None, &NATIVE, true, &[]).unwrap();
             assert_eq!(plain.len(), notify.len());
             for (p, n) in plain.iter().zip(&notify) {
                 if p != n {
@@ -725,7 +732,7 @@ mod tests {
                 let Ok(Some(_)) = NATIVE.number(&rule.syscall) else {
                     continue;
                 };
-                let prog = build(std::slice::from_ref(rule), None, &NATIVE, false).unwrap();
+                let prog = build(std::slice::from_ref(rule), None, &NATIVE, false, &[]).unwrap();
                 for i in 0..200 {
                     let mut args = [0u64; 6];
                     for a in &mut args {
@@ -761,7 +768,7 @@ mod tests {
             else {
                 panic!("a Linux plan");
             };
-            let prog = build(&plan.seccomp, None, &NATIVE, false).unwrap();
+            let prog = build(&plan.seccomp, None, &NATIVE, false, &[]).unwrap();
             for name in [
                 "mount",
                 "umount2",
@@ -816,6 +823,7 @@ mod tests {
             None,
             &NATIVE,
             false,
+            &[],
         )
         .unwrap();
         let nr = NATIVE.number(&acct).unwrap().unwrap();
@@ -925,7 +933,7 @@ mod tests {
     fn the_allowlist_allows_exactly_its_numbers() {
         for set in sets() {
             for notify in [false, true] {
-                let prog = build(&[], Some(&set), &NATIVE, notify).unwrap();
+                let prog = build(&[], Some(&set), &NATIVE, notify, &[]).unwrap();
                 assert!(prog.len() < 4096, "{}", prog.len());
                 let refused = if notify {
                     libc::SECCOMP_RET_USER_NOTIF
@@ -965,7 +973,7 @@ mod tests {
 
     #[test]
     fn calls_above_the_table_are_enosys_by_default() {
-        let prog = build(&[], None, &NATIVE, false).unwrap();
+        let prog = build(&[], None, &NATIVE, false, &[]).unwrap();
         for nr in [0, NEWEST_SYSCALL] {
             assert_eq!(
                 run(
@@ -1004,7 +1012,7 @@ mod tests {
             None,
         )];
         let allowed = allowed_numbers(std::slice::from_ref(&socket), START_CALLS, &NATIVE).unwrap();
-        let prog = build(&rules, Some(&allowed), &NATIVE, false).unwrap();
+        let prog = build(&rules, Some(&allowed), &NATIVE, false, &[]).unwrap();
         let nr = NATIVE.number(&socket).unwrap().unwrap();
         let udp = Data {
             nr,

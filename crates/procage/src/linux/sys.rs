@@ -410,6 +410,10 @@ const FSMOUNT_CLOEXEC: u64 = 0x1;
 const FSCONFIG_SET_STRING: u64 = 1;
 const FSCONFIG_CMD_CREATE: u64 = 6;
 const RESOLVE_NO_SYMLINKS: u64 = 0x4;
+/// Not above the starting directory (`RESOLVE_BENEATH`).
+const RESOLVE_BENEATH: u64 = 0x8;
+/// The starting directory is the root (`RESOLVE_IN_ROOT`).
+const RESOLVE_IN_ROOT: u64 = 0x10;
 
 /// `struct open_how`.
 #[repr(C)]
@@ -3497,6 +3501,22 @@ pub(crate) fn wait_listener(listener: &OwnedFd, timeout_ms: c_int) -> Result<Wai
     }
 }
 
+/// Asks the kernel to wake the waiting side of `listener` on the CPU of the
+/// one that wakes it (`SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP`, Linux 6.6): the
+/// caller sleeps while the supervisor works, so the two take turns. Waking
+/// another CPU is most of what an answer costs; nothing else changes.
+pub(crate) fn take_turns(listener: &OwnedFd) {
+    const SYNC_WAKE_UP: libc::c_ulong = 1;
+    // SAFETY: the ioctl takes its flags as an integer.
+    unsafe {
+        libc::ioctl(
+            listener.as_raw_fd(),
+            libc::SECCOMP_IOCTL_NOTIF_SET_FLAGS,
+            SYNC_WAKE_UP,
+        )
+    };
+}
+
 /// One refused call the kernel reported.
 pub(crate) struct Notification {
     pub(crate) id: u64,
@@ -3543,8 +3563,10 @@ pub(crate) fn answer_eperm(listener: &OwnedFd, id: u64) -> Result<(), i32> {
 /// `bind` under a supervised network whose Landlock domain refuses the
 /// child's own TCP connect and bind (a socket swapped in gains nothing),
 /// and a signal call aimed at the caller's own process, thread or process
-/// group, named in a register (the blocked caller pins the id). Never for
-/// an IP decision, nor a signal to another process.
+/// group, named in a register (the blocked caller pins the id), and a file
+/// call that was only looked at (Landlock and the mounts decide it, whatever
+/// its path has become). Never for an IP decision, a signal to another
+/// process, or an open a decider allowed.
 pub(crate) fn answer_continue(listener: &OwnedFd, id: u64) -> Result<(), i32> {
     let mut resp = libc::seccomp_notif_resp {
         id,
@@ -3674,6 +3696,190 @@ pub(crate) fn read_memory(tid: libc::pid_t, addr: u64, buf: &mut [u8]) -> Result
         Ok(_) => Err(libc::EFAULT),
         Err(_) => Err(errno()),
     }
+}
+
+/// The NUL-terminated string at `addr` in the memory of thread `tid`,
+/// without its NUL: at most a path's length (`ENAMETOOLONG`). Read up to
+/// one 4 KiB boundary at a time, since what follows may not be mapped.
+pub(crate) fn read_string(tid: libc::pid_t, addr: u64) -> Result<Vec<u8>, i32> {
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < libc::PATH_MAX as usize {
+        let at = addr.checked_add(out.len() as u64).ok_or(libc::EFAULT)?;
+        let mut chunk = [0u8; 4096];
+        let chunk = &mut chunk[..4096 - (at % 4096) as usize];
+        read_memory(tid, at, chunk)?;
+        match chunk.iter().position(|&b| b == 0) {
+            Some(end) => {
+                out.extend_from_slice(&chunk[..end]);
+                return Ok(out);
+            }
+            None => out.extend_from_slice(chunk),
+        }
+    }
+    Err(libc::ENAMETOOLONG)
+}
+
+/// What `fstat` says of a file.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stat {
+    dev: u64,
+    ino: u64,
+    pub(crate) mode: u32,
+    pub(crate) links: u64,
+}
+
+impl Stat {
+    fn is(&self, kind: u32) -> bool {
+        self.mode & libc::S_IFMT == kind
+    }
+
+    pub(crate) fn is_file(&self) -> bool {
+        self.is(libc::S_IFREG)
+    }
+
+    pub(crate) fn is_dir(&self) -> bool {
+        self.is(libc::S_IFDIR)
+    }
+
+    pub(crate) fn is_link(&self) -> bool {
+        self.is(libc::S_IFLNK)
+    }
+
+    /// Whether both are the same object.
+    pub(crate) fn same(&self, other: &Stat) -> bool {
+        (self.dev, self.ino) == (other.dev, other.ino)
+    }
+}
+
+pub(crate) fn stat(fd: &OwnedFd) -> Result<Stat, i32> {
+    // SAFETY: fstat fills a zeroed struct on our stack.
+    let st = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &raw mut st) != 0 {
+            return Err(errno());
+        }
+        st
+    };
+    #[allow(clippy::unnecessary_cast, reason = "the widths differ by architecture")]
+    Ok(Stat {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+        mode: st.st_mode,
+        links: st.st_nlink as u64,
+    })
+}
+
+/// The real path of what `fd` holds, as the kernel names it.
+pub(crate) fn real_path(fd: &OwnedFd) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .ok()
+        .filter(|p| p.is_absolute())
+}
+
+/// Whether the mount `fd` was opened through is read-only.
+pub(crate) fn read_only(fd: &OwnedFd) -> bool {
+    // SAFETY: fstatvfs fills a zeroed struct on our stack.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        libc::fstatvfs(fd.as_raw_fd(), &raw mut st) == 0 && st.f_flag & libc::ST_RDONLY != 0
+    }
+}
+
+/// Whether this process may access `path` as `mode` says, by its effective
+/// ids.
+pub(crate) fn accessible(path: &std::path::Path, mode: c_int) -> bool {
+    let Ok(path) = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())) else {
+        return false;
+    };
+    // SAFETY: faccessat with a NUL-terminated path.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) == 0 }
+}
+
+/// `openat2` in `dir` (the working directory without one), owned.
+fn open_how(dir: Option<&OwnedFd>, path: &CStr, how: &OpenHow) -> Result<OwnedFd, i32> {
+    let dir = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    // SAFETY: openat2 with a NUL-terminated path and a struct the caller
+    // borrows for the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir,
+            path.as_ptr(),
+            std::ptr::from_ref(how),
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    let fd = c_int::try_from(check(rc)?).map_err(|_| libc::EBADF)?;
+    // SAFETY: the kernel just created this descriptor for us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `path` as an `O_PATH` descriptor, with `root` as the root directory:
+/// neither a link nor `..` leads out of it, and a link in `/proc` that is no
+/// path (`/proc/self/fd/3`) is refused.
+pub(crate) fn open_below(root: &OwnedFd, path: &CStr, follow: bool) -> Result<OwnedFd, i32> {
+    let last = if follow { 0 } else { libc::O_NOFOLLOW };
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC | last) as u64,
+        mode: 0,
+        resolve: RESOLVE_IN_ROOT,
+    };
+    open_how(Some(root), path, &how)
+}
+
+/// What `held` (an `O_PATH` descriptor) holds, opened with `flags`.
+pub(crate) fn reopen(held: &OwnedFd, flags: c_int) -> Result<OwnedFd, i32> {
+    let path =
+        CString::new(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(|_| libc::EINVAL)?;
+    let how = OpenHow {
+        flags: (flags | libc::O_CLOEXEC | libc::O_NOCTTY) as u64,
+        mode: 0,
+        resolve: 0,
+    };
+    open_how(None, &path, &how)
+}
+
+/// Makes the file `name` in `dir` and opens it with `flags`; `EEXIST` when
+/// anything is there, a link included.
+pub(crate) fn create_in(
+    dir: &OwnedFd,
+    name: &CStr,
+    flags: c_int,
+    mode: u32,
+) -> Result<OwnedFd, i32> {
+    let how = OpenHow {
+        flags: (flags | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        mode: u64::from(mode),
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+    };
+    open_how(Some(dir), name, &how)
+}
+
+/// Answers notification `id` with a duplicate of `fd` put into the caller's
+/// table (`SECCOMP_IOCTL_NOTIF_ADDFD`, in one step with the answer): the
+/// call returns its number.
+pub(crate) fn hand_descriptor(
+    listener: &OwnedFd,
+    id: u64,
+    fd: &OwnedFd,
+    cloexec: bool,
+) -> Result<(), i32> {
+    let mut add = libc::seccomp_notif_addfd {
+        id,
+        flags: libc::SECCOMP_ADDFD_FLAG_SEND as u32,
+        srcfd: fd.as_raw_fd() as u32,
+        newfd: 0,
+        newfd_flags: if cloexec { libc::O_CLOEXEC as u32 } else { 0 },
+    };
+    // SAFETY: the ioctl reads the structure on this frame.
+    let rc = unsafe {
+        libc::ioctl(
+            listener.as_raw_fd(),
+            libc::SECCOMP_IOCTL_NOTIF_ADDFD,
+            &raw mut add,
+        )
+    };
+    if rc < 0 { Err(errno()) } else { Ok(()) }
 }
 
 fn sockopt_int(fd: &OwnedFd, option: c_int) -> Result<c_int, i32> {

@@ -44,7 +44,9 @@ use procage::policy::{
     AbsPath, Access, Base, Construct, EnvPolicy, Exec, FsRule, FsTarget, GapKind, Grant, GrantName,
     HardDenyClass, Lifetime, LowerError, LowerOptions, Network, Policy, Port, Ports, Tier, Tty,
 };
-use procage::{Cage, CageError, CageOptions, Child, SpawnArgs, SpawnError};
+use procage::{
+    Cage, CageError, CageOptions, Child, PathRequest, SpawnArgs, SpawnError, Unsupported,
+};
 
 const EPERM: i32 = 1;
 const ECONNREFUSED: i32 = 111;
@@ -146,9 +148,6 @@ fn for_tier(mut p: Policy, tier: Tier) -> Policy {
     p
 }
 
-/// Options for `tier`: on T1 the data classes and literal rules may be
-/// approximated. With `PROCAGE_ESCAPE_VIOLATIONS=1` cages report refused
-/// calls, so the suite shows that reporting weakens nothing.
 /// The lowering options [`options`] starts from.
 fn masked() -> LowerOptions {
     LowerOptions::default()
@@ -158,10 +157,13 @@ fn masked() -> LowerOptions {
         .allow(Construct::FsLiteral)
 }
 
+/// Options for `tier`: on T1 the data classes and literal rules may be
+/// approximated. With `PROCAGE_ESCAPE_VIOLATIONS=1` cages report refused
+/// calls and files, so the suite shows that reporting weakens nothing.
 fn options(tier: Tier) -> CageOptions {
     let options = CageOptions::default().with_tier(tier).with_lower(masked());
     if std::env::var_os("PROCAGE_ESCAPE_VIOLATIONS").is_some_and(|v| v == "1") {
-        options.with_violations()
+        options.with_file_violations()
     } else {
         options
     }
@@ -2474,10 +2476,10 @@ fn r32_the_seccomp_listener_stays_out_of_reach() {
         let line = first_result(out.as_bytes()).unwrap_or_else(|| panic!("{tier}: {out}"));
         assert!(line.starts_with("own=0 "), "{tier}: {line}");
         assert!(line.ends_with(" reopened=0"), "{tier}: {line}");
-        assert_eq!(
+        assert!(matches!(
             child.violations().coverage(),
-            &procage::Coverage::SystemCalls
-        );
+            procage::Coverage::SystemCalls | procage::Coverage::SystemCallsAndFiles
+        ));
     }
 }
 
@@ -4673,5 +4675,72 @@ fn r02_a_link_on_a_globs_way_opens_and_uncovers_nothing() {
                 }
             }
         }
+    }
+}
+
+/// Reads and writes `work/s` while it is switched between two files.
+const SWITCHING: &str = "(i=0; while [ $i -lt 400 ]; do ln -sfn ../out/other work/s; \
+       ln -sfn ../out/yes work/s; i=$((i+1)); done; touch work/over) & \
+     while [ ! -e work/over ]; do cat work/s; echo x >> work/s; \
+     done 2>/dev/null | sort -u; wait";
+
+/// A decider's yes opens the file it was asked about: not another one that
+/// the child puts at the name while the question is out, and not what a rule
+/// or a class denies, which is never asked about. Where the caller cannot
+/// supervise its children the cage is refused.
+#[test]
+fn r46_an_approved_open_reaches_only_its_file() {
+    let supervised = net_supervisor("r46");
+    for tier in tiers() {
+        let d = scratch(&format!("approved-{tier}"));
+        for dir in ["work/shut", "out", "home/.ssh"] {
+            std::fs::create_dir_all(d.join(dir)).unwrap();
+        }
+        for f in [
+            "out/yes",
+            "out/other",
+            "work/shut/f",
+            "home/.ssh/id_ed25519",
+        ] {
+            std::fs::write(d.join(f), format!("<{f}>\n")).unwrap();
+        }
+        let mut p = policy();
+        p.process.fork = true;
+        p.process.exec = Exec::Any;
+        p.fs.push(rule(Access::Write, d.join("work")));
+        p.fs.push(rule(Access::Read, d.join("work")));
+        if tier == Tier::T1 {
+            p.fs.push(rule(Access::Hide, d.join("work/shut")));
+        }
+        // Yes to all but `other`: only the policy keeps the rest closed.
+        let other = d.join("out/other");
+        let options =
+            options(tier)
+                .with_home(d.join("home"))
+                .with_path_decider(move |r: &PathRequest| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    r.path != other
+                });
+        let cage = match Cage::with_options(&for_tier(p, tier), &options) {
+            Ok(cage) => cage,
+            Err(CageError::Unsupported(Unsupported::Setting { .. })) if !supervised => continue,
+            Err(e) => panic!("{tier}: {e}"),
+        };
+        assert!(supervised, "{tier}: a decider that nothing asks");
+        // On T2 nothing hides a part of a writable tree.
+        let hidden = if tier == Tier::T1 { "work/shut/f" } else { "" };
+        let said = script(
+            &cage,
+            &d,
+            &format!("cat home/.ssh/id_ed25519 {hidden} 2>/dev/null; {SWITCHING}"),
+        );
+        let mut lines: Vec<_> = said.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["<out/yes>", "x"], "{tier}");
+        assert_eq!(
+            std::fs::read_to_string(d.join("out/other")).unwrap(),
+            "<out/other>\n",
+            "{tier}"
+        );
     }
 }

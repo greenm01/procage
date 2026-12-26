@@ -423,6 +423,11 @@ impl Cage {
     /// [`CageError::AlreadySandboxed`] in a process that is itself
     /// sandboxed.
     pub fn with_options(policy: &Policy, options: &CageOptions) -> Result<Cage, CageError> {
+        if options.path_decider.is_some() {
+            return Err(CageError::Unsupported(Unsupported::Setting {
+                setting: "a path decider (macOS has no way to hold an open while it is decided)",
+            }));
+        }
         let lib = libsandbox()?;
         // A sandboxed process cannot cage a child (the kernel refuses or
         // ignores a second profile); say so before anything else fails.

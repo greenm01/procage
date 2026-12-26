@@ -96,7 +96,6 @@ pub fn by_json(by: &Decider, target: Target) -> Value {
         }
         Decider::Layer => json!({"kind": "layer"}),
         Decider::Setting(name) => json!({"kind": "setting", "name": name}),
-        Decider::Unhandled => json!({"kind": "unhandled"}),
         Decider::Default => json!({"kind": "default"}),
         _ => json!({"kind": "none"}),
     }
@@ -114,7 +113,6 @@ fn by_text(by: &Decider, target: Target) -> String {
         ),
         Decider::Layer => "a rule of the policy's raw layer".into(),
         Decider::Setting(name) => format!("the policy's {name} setting"),
-        Decider::Unhandled => "nothing: the backend does not handle this access".into(),
         Decider::Default => "the default (nothing in the policy allows it)".into(),
         _ => "nothing".into(),
     }

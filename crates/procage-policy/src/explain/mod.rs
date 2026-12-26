@@ -98,8 +98,9 @@ pub struct Question {
     pub op: Op,
     /// The path, which must be canonical for the target.
     pub path: Vec<u8>,
-    /// The file's mode bits, for rules on set-user-ID files (default
-    /// `0o755` for exec, `0o644` otherwise).
+    /// The file's mode (`st_mode`; default `0o755` for exec, `0o644`
+    /// otherwise): for rules on set-user-ID files, and on Linux for a
+    /// directory, where reading lists it and writing makes a file in it.
     pub mode: u32,
 }
 
@@ -173,8 +174,6 @@ pub enum Decider {
     Layer,
     /// A policy setting, by name (`exec`, `network`, `ipc.posix_shm`, …).
     Setting(&'static str),
-    /// Linux: the ruleset does not handle the right, so Landlock allows it.
-    Unhandled,
     /// Nothing allows it: the default denies.
     Default,
     /// Not modelled: nothing decided.
@@ -350,10 +349,24 @@ impl Explainer {
         self.target
     }
 
+    /// The decision about `question` for a spawn with `context`, without
+    /// looking for a remedy (which lowers the policy again, more than once):
+    /// for many questions in a row.
+    pub fn decide(&self, question: &Question, context: &Context) -> Result<Answer, ExplainError> {
+        let path = canonical(self.target, &question.path)?;
+        let verdict = self.verdict(&question.op, &path, question.mode, context);
+        Ok(Answer {
+            decision: verdict.decision,
+            by: verdict.by,
+            caveat: verdict.caveat,
+            remedy: None,
+        })
+    }
+
     /// Answers `question` for a spawn with `context`.
     pub fn explain(&self, question: &Question, context: &Context) -> Result<Answer, ExplainError> {
         let path = canonical(self.target, &question.path)?;
-        let verdict = self.decide(&question.op, &path, question.mode, context);
+        let verdict = self.verdict(&question.op, &path, question.mode, context);
         let remedy = if verdict.decision == Decision::Denied {
             self.remedy(question, &path, context, &verdict)
         } else {
@@ -367,13 +380,13 @@ impl Explainer {
         })
     }
 
-    fn decide(&self, op: &Op, path: &AbsPath, mode: u32, context: &Context) -> Verdict {
+    fn verdict(&self, op: &Op, path: &AbsPath, mode: u32, context: &Context) -> Verdict {
         if !MODELLED.contains(op) {
             return Verdict::not_modelled();
         }
         match &self.model {
             Model::MacOs(m) => m.decide(op, path, mode, context),
-            Model::Linux(m) => m.decide(op, path, context),
+            Model::Linux(m) => m.decide(op, path, mode, context),
         }
     }
 
@@ -429,7 +442,7 @@ impl Explainer {
                     Err(_) => return None,
                 }
             };
-            let after = next.decide(&question.op, path, question.mode, context);
+            let after = next.verdict(&question.op, path, question.mode, context);
             match after.decision {
                 Decision::Allowed => {
                     let diff = diff(&self.policy, &policy, &[self.target], &options).ok()?;

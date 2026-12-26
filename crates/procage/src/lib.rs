@@ -256,6 +256,8 @@ mod golden;
 mod handle;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod options;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod path_decider;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use backend::{Cage, Child};
@@ -265,6 +267,8 @@ pub use error::{CageError, GrantError, SpawnError, Step, Unsupported};
 pub use handle::Output;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use options::{CageOptions, SpawnArgs};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use path_decider::{DecidePath, PathAccess, PathRequest};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use unix::TMPDIR_GRANT;
 
