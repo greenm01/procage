@@ -273,6 +273,7 @@ why the numbering has gaps.
 | R-42 | Directories closed to the set-up | The set-up looks for what to cover and cannot search a directory of the caller's own (mode 000). The child runs as the owner, opens it again and reaches what lay in it. Such a directory is covered itself. | Linux | mitigate | mitigated | tests/escape_linux.rs::r42_a_closed_directory_is_no_proof_of_absence | — |
 | R-43 | Leftovers that harm the caller | The child nests directories in its private temporary directory so deep, or closes them, that removing them overflows the caller's stack, takes minutes or fails. The removal uses constant stack and descriptors, follows no link, opens what was closed, and works on the caller's thread for at most a second. | macOS, Linux | mitigate | mitigated | tests/escape_macos.rs::r43_what_a_run_leaves_behind_is_removed, tests/escape_linux.rs::r43_what_a_run_leaves_behind_is_removed | — |
 | R-44 | A listener beyond loopback | With loopback access the child listens on every address of the machine, and other machines connect to it. On Linux the run's supervisor binds loopback addresses only. On macOS Seatbelt's `localhost` is every address of the machine and nothing is checked when a connection is accepted, so `net-loopback` is an approximation, refused until accepted by name (the `build` preset accepts it). | macOS, Linux | mitigate | partial | tests/escape_macos.rs::r44_a_listener_beyond_loopback_needs_consent, tests/escape_linux.rs::r44_a_listener_stays_on_loopback | — |
+| R-45 | Metadata of files outside the writable trees | Landlock has no right for a change of a file's mode, owner, times or extended attributes, so the child could open the user's files to everyone, close them, or make a build tool take them for new. On macOS the profile denies it. On Linux tier T1 every mount but the writable trees is read-only. | macOS, Linux | mitigate | partial | tests/escape_macos.rs::r45_metadata_outside_the_writable_trees_stays, tests/escape_linux.rs::r45_metadata_outside_the_writable_trees_stays | — |
 
 ### Harness responsibilities
 
@@ -337,6 +338,9 @@ why the numbering has gaps.
   without a PID namespace (`Signals::SameUser`, `Cage::exec`) has no first
   process to restore covers: there the new file stays open for the rest of
   the run. Do not change protected files from outside during such a run.
+- **R-45** On Linux tier T2 (no mount namespace) the child can change the
+  mode, times and extended attributes of files the user owns, wherever it can
+  name them. It cannot read or write their contents by that.
 - **R-44** On macOS, once `net-loopback` is accepted, other machines may
   reach what the run listens on, at the allowed ports, while it runs.
 - **R-39** On Linux tier T1 only what exists at spawn is covered (the

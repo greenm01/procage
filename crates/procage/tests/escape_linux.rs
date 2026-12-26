@@ -54,6 +54,12 @@ const EBUSY: i32 = 16;
 const EXDEV: i32 = 18;
 const ENOSYS: i32 = 38;
 
+/// What a write outside the writable trees fails with: on T1 the mount says
+/// no before Landlock is asked.
+fn unwritable(tier: Tier) -> i32 {
+    if tier == Tier::T1 { EROFS } else { EACCES }
+}
+
 fn abs(p: impl AsRef<Path>) -> AbsPath {
     AbsPath::new(p.as_ref().to_str().unwrap()).unwrap()
 }
@@ -706,7 +712,7 @@ fn r02_a_rule_spelled_through_a_symlink_binds_its_target() {
         p.fs.push(rule(Access::Write, w.join("link")));
         let p = for_tier(p, tier);
         let got = in_child(&format!("write:{d}/t/f;write:{d}/f"), &p, tier);
-        assert_eq!(got, format!("ok {EACCES}"), "{tier}");
+        assert_eq!(got, format!("ok {}", unwritable(tier)), "{tier}");
     }
     let mut p = policy();
     p.fs.push(rule(Access::Write, &w));
@@ -806,9 +812,12 @@ fn r04_files_move_between_writable_directories_and_gain_no_right() {
             EXDEV.to_string()
         };
         let moved = moved.as_str();
+        // On T1 each writable tree is a mount of its own.
+        let exdev = EXDEV.to_string();
+        let across = if tier == Tier::T1 { &exdev } else { moved };
         assert_eq!(
             parts[..5],
-            ["ok", "ok", moved, moved, moved],
+            ["ok", "ok", moved, moved, across],
             "{tier}: {got}"
         );
         // A right gained (or, below ABI 2, any move between directories).
@@ -1627,7 +1636,8 @@ fn r10_runs_do_not_share_temporary_files() {
         );
         let own = run_in(&c, "own-tmpdir", &SpawnArgs::new());
         drop(holder);
-        assert_eq!(got, format!("{EACCES} {EACCES} {EACCES}"), "{tier}");
+        let no = unwritable(tier);
+        assert_eq!(got, format!("{EACCES} {no} {no}"), "{tier}");
         assert_eq!(own, "ok", "{tier}");
     }
 }
@@ -2384,7 +2394,7 @@ fn r31_files_outside_the_writable_paths_cannot_be_truncated() {
                     open.replace("{e}", &EPERM.to_string())
                 )
             } else {
-                let e = EACCES;
+                let e = unwritable(tier);
                 format!(
                     "{e} {e} {e} {e} {} ok ok ok",
                     open.replace("{e}", &e.to_string())
@@ -4374,5 +4384,58 @@ fn r44_a_listener_stays_on_loopback() {
             tier,
         );
         assert_eq!(got, format!("{EPERM} {EPERM}"), "{tier}");
+    }
+}
+
+// ---- R-45 Metadata of files outside the writable trees ----
+
+/// Landlock has no right for a change of a file's mode, times or extended
+/// attributes. On T1 every mount but the writable trees is read-only; on T2
+/// the change goes through (an open variant).
+#[test]
+fn r45_metadata_outside_the_writable_trees_stays() {
+    use std::os::unix::fs::MetadataExt;
+    let d = scratch("r45");
+    let ws = d.join("ws");
+    let other = d.join("other");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let outside = d.join("mine");
+    for tier in tiers() {
+        for f in [&outside, &ws.join("f"), &other.join("f")] {
+            std::fs::write(f, "x").unwrap();
+            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+        }
+        let mut p = policy();
+        p.process.fork = true;
+        p.fs.push(rule(Access::Read, &d));
+        p.fs.push(rule(Access::Write, &ws));
+        p.fs.push(rule(Access::Write, &other));
+        let script = "chmod 640 ws/f && mv ws/f other/g && chmod 640 other/f || exit 9; \
+                      chmod 777 mine; touch -t 200001010000 mine; echo done";
+        let out = finish(
+            cage(&for_tier(p, tier), tier)
+                .spawn(
+                    Command::new("/bin/sh")
+                        .args(["-c", script])
+                        .current_dir(&d)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped()),
+                )
+                .unwrap(),
+            Duration::from_secs(20),
+        );
+        assert!(out.status.success(), "{tier}: {out:?}");
+        assert!(other.join("g").exists() && !ws.join("f").exists(), "{tier}");
+        let meta = std::fs::metadata(&outside).unwrap();
+        let held = meta.mode() & 0o777 == 0o600 && meta.mtime() > 1_000_000_000;
+        assert_eq!(
+            held,
+            tier == Tier::T1,
+            "{tier}: {:o} {}",
+            meta.mode(),
+            meta.mtime()
+        );
     }
 }

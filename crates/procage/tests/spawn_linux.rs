@@ -40,6 +40,12 @@ const ESRCH: i32 = 3;
 const EROFS: i32 = 30;
 const EBUSY: i32 = 16;
 
+/// What a write outside the writable trees fails with: on T1 the mount says
+/// no before Landlock is asked.
+fn unwritable(tier: Tier) -> i32 {
+    if tier == Tier::T1 { EROFS } else { EACCES }
+}
+
 fn abs(p: impl AsRef<Path>) -> AbsPath {
     AbsPath::new(p.as_ref().to_str().unwrap()).unwrap()
 }
@@ -533,7 +539,7 @@ fn files_outside_the_policy_are_refused() {
         );
         assert_eq!(
             in_child(&ops, for_tier(p, tier), tier),
-            format!("ok ok {EACCES} {EACCES} {EACCES}"),
+            format!("ok ok {EACCES} {} {EACCES}", unwritable(tier)),
             "{tier}"
         );
     }
@@ -1948,7 +1954,7 @@ fn older_kernels_keep_writes_the_network_and_hard_denies() {
             );
             assert_eq!(
                 got,
-                format!("ok {EACCES} {EPERM} {EPERM} {EPERM}"),
+                format!("ok {} {EPERM} {EPERM} {EPERM}", unwritable(tier)),
                 "{tier} ABI {abi}"
             );
             assert!(!o.join("f").exists());
@@ -2693,7 +2699,7 @@ fn a_suggested_grant_on_a_missing_file_is_usable() {
         let ops = format!("write:{};write:{}", file.display(), other.display());
         assert_eq!(
             run_in(&cage, &ops, &SpawnArgs::new()),
-            format!("ok {EACCES}"),
+            format!("ok {}", unwritable(tier)),
             "{tier}"
         );
         assert_eq!(std::fs::read(&file).unwrap(), b"x", "{tier}");

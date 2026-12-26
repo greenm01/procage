@@ -571,6 +571,7 @@ pub(super) fn mounts(
             ChildMount::Bind { optional, .. } | ChildMount::Tmpfs { optional, .. } => {
                 *optional = Some(held);
             }
+            ChildMount::Writable { .. } => {}
         }
         out.push((depth(&p.path), p.path, std::cmp::Reverse(cover), mount));
     }
@@ -593,6 +594,50 @@ pub(super) fn mounts(
         kept.push(mount);
     }
     Ok(kept)
+}
+
+/// What stays writable when every other mount becomes read-only: the
+/// outermost of the `writable` paths. Devices, sockets and pipes work on a
+/// read-only mount as they are. `None` when that is everything.
+pub(super) fn writable_mounts(writable: &[PathBuf]) -> Result<Option<Vec<ChildMount>>, SpawnError> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for path in writable {
+        // A path of the kernel's names something else for every process:
+        // the whole file system stays writable, and Landlock decides.
+        let path = if path.starts_with("/proc") {
+            Path::new("/proc")
+        } else {
+            path
+        };
+        match std::fs::canonicalize(path) {
+            Ok(real) => roots.push(real),
+            // Nothing to write: a rule that needs it said so already.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(path_error(path, e.raw_os_error().unwrap_or(libc::EIO))),
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    let mut out: Vec<ChildMount> = Vec::new();
+    let mut outer: Option<PathBuf> = None;
+    for root in roots {
+        if root == Path::new("/") {
+            return Ok(None);
+        }
+        // Sorted by component, so what a root holds follows it.
+        if outer.as_ref().is_some_and(|o| root.starts_with(o)) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&root)
+            .map_err(|e| path_error(&root, e.raw_os_error().unwrap_or(libc::EIO)))?;
+        if meta.is_dir() || meta.is_file() {
+            let c = c_path(&root)?;
+            let id = sys::identity(&c).map_err(|e| path_error(&root, e))?;
+            out.push(ChildMount::Writable { path: c, id });
+            outer = Some(root);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// After the child refused a mount (`ELOOP`, `ESTALE`): the first planned

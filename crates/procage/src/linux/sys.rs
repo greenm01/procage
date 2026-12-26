@@ -346,6 +346,9 @@ pub(crate) enum ChildMount {
         /// fails the spawn.
         optional: Option<OwnedFd>,
     },
+    /// A tree or file the run may write: it stays writable when every other
+    /// mount becomes read-only (see [`only_writable`]).
+    Writable { path: CString, id: Identity },
 }
 
 impl ChildMount {
@@ -354,6 +357,7 @@ impl ChildMount {
             ChildMount::Bind { optional, .. } | ChildMount::Tmpfs { optional, .. } => {
                 optional.as_ref()
             }
+            ChildMount::Writable { .. } => None,
         }
     }
 
@@ -389,6 +393,7 @@ impl ChildMount {
             ChildMount::Tmpfs {
                 target, target_id, ..
             } => vec![(target.as_c_str(), *target_id)],
+            ChildMount::Writable { path, id } => vec![(path.as_c_str(), *id)],
         }
     }
 }
@@ -424,6 +429,7 @@ struct MountAttr {
 }
 
 /// A descriptor the mount sequence closes when it is done with it.
+#[derive(Debug)]
 struct Fd(c_int);
 
 impl Drop for Fd {
@@ -523,15 +529,42 @@ fn attach(mount: &Fd, target: &Fd) -> Result<(), i32> {
 /// A clone of the tree at `source`, the flags set on every mount in it,
 /// attached over `target`.
 fn bind_planned(source: &Fd, target: &Fd, attrs: u64) -> Result<(), i32> {
+    let tree = clone_tree(source)?;
+    set_attrs(&tree, attrs)?;
+    attach(&tree, target)
+}
+
+/// A clone of the mounts at `source` and below it, attached nowhere yet.
+fn clone_tree(source: &Fd) -> Result<Fd, i32> {
     let flags = OPEN_TREE_CLONE as c_ulong
         | libc::O_CLOEXEC as c_ulong
         | libc::AT_EMPTY_PATH as c_ulong
         | libc::AT_RECURSIVE as c_ulong;
     // SAFETY: open_tree on a descriptor we own and an empty path.
     let rc = unsafe { libc::syscall(libc::SYS_open_tree, source.0, c"".as_ptr(), flags) };
-    let tree = syscall_fd(rc)?;
-    set_attrs(&tree, attrs)?;
-    attach(&tree, target)
+    syscall_fd(rc)
+}
+
+/// Makes every mount read-only but the [`ChildMount::Writable`] ones. No
+/// Landlock right covers a change of a file's mode, owner, times or extended
+/// attributes: without this the child could make it on every file of the
+/// caller's. `trees` has room for each of them: nothing is allocated here.
+fn only_writable(mounts: &[ChildMount], trees: &mut Vec<Fd>) -> Result<(), i32> {
+    let writable = || {
+        mounts.iter().filter_map(|m| match m {
+            ChildMount::Writable { path, id } => Some((path, *id)),
+            _ => None,
+        })
+    };
+    for (path, id) in writable().take(trees.capacity()) {
+        trees.push(clone_tree(&open_planned(path, id)?)?);
+    }
+    set_attrs(&open_no_links(c"/")?, MOUNT_ATTR_RDONLY)?;
+    for (tree, (path, id)) in trees.iter().zip(writable()) {
+        attach(tree, &open_planned(path, id)?)?;
+    }
+    trees.clear();
+    Ok(())
 }
 
 /// A new tmpfs with `mode` and `attrs`, attached over `target`.
@@ -596,6 +629,7 @@ fn make(m: &ChildMount) -> Result<(), i32> {
             mode,
             ..
         } => tmpfs_planned(&open_planned(target, *target_id)?, mode, *attrs),
+        ChildMount::Writable { .. } => Ok(()),
     }
 }
 
@@ -663,6 +697,8 @@ fn keep(m: &ChildMount) -> Kept {
         // The run's own `/dev/shm`.
         ChildMount::Tmpfs { mode, .. } if mode.to_bytes() != b"000" => return Kept::Yes,
         ChildMount::Tmpfs { target, attrs, .. } => (target, true, *attrs),
+        // One the host replaced is read-only from then on.
+        ChildMount::Writable { .. } => return Kept::Yes,
     };
     let result = (|| {
         let fd = match open_no_links(target) {
@@ -716,8 +752,23 @@ pub(crate) struct Isolate {
     pub(crate) uid_map: Vec<u8>,
     pub(crate) gid_map: Vec<u8>,
     pub(crate) mounts: std::sync::Arc<[ChildMount]>,
+    /// Room for the writable trees while the rest becomes read-only; `None`
+    /// where the policy lets the run write everywhere.
+    pub(crate) trees: Option<Trees>,
     /// With a PID namespace: how the program names itself to the parent.
     pub(crate) introduce: Option<Introduce>,
+}
+
+/// Descriptors of the child sequence, with their room allocated before it.
+#[derive(Debug)]
+pub(crate) struct Trees(Vec<Fd>);
+
+impl Trees {
+    /// Room for the [`ChildMount::Writable`] ones of `mounts`.
+    pub(crate) fn of(mounts: &[ChildMount]) -> Trees {
+        let writable = |m: &&ChildMount| matches!(m, ChildMount::Writable { .. });
+        Trees(Vec::with_capacity(mounts.iter().filter(writable).count()))
+    }
 }
 
 /// How the program in a PID namespace names itself to the parent, whose
@@ -2064,6 +2115,9 @@ impl ChildPlan {
             // Before the namespace's init starts, which keeps them.
             mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
                 .map_err(|e| fail(steps::MOUNTS, e))?;
+            if let Some(Trees(trees)) = &mut iso.trees {
+                only_writable(&iso.mounts, trees).map_err(|e| fail(steps::MOUNTS, e))?;
+            }
             for m in iso.mounts.iter() {
                 match make(m) {
                     // A removed cover's name may be gone or taken by
@@ -2273,6 +2327,7 @@ pub(crate) fn probe_userns(flags: c_int) -> Result<(), i32> {
             write_file(c"/proc/self/uid_map", &uid_map)?;
             write_file(c"/proc/self/gid_map", &gid_map)?;
             mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)?;
+            set_attrs(&open_no_links(c"/")?, MOUNT_ATTR_RDONLY)?;
             let target = open_planned(c"/tmp", tmp)?;
             bind_planned(&target, &target, MOUNT_ATTR_RDONLY)?;
             tmpfs_planned(&target, c"0700", 0)

@@ -135,6 +135,15 @@ Each of these is an approximation accepted with `LowerOptions::accept_spawn_snap
 
 Looking for class paths under writable trees walks them; a tree with more entries than the walk limit (`CageOptions::with_walk_limit`, `--walk-limit`, `walk_limit` in Python, `walkLimit` in Node.js; 1,000,000 by default) fails the spawn with `SpawnError::Walk` rather than going unchecked.
 
+## Everything else is read-only
+
+Landlock rules on opening, creating and removing files. It has no right for `chmod`, `chown`, `utimensat` or `setxattr`, so by itself it lets a command change the mode, times and attributes of any file you own. On T1 procage therefore makes every mount read-only except the trees the policy lets the run write; devices, pipes and sockets work as before. Two consequences:
+
+- each writable tree is a mount of its own, so a file cannot be *renamed* or hard-linked from one into another, or from the run's `TMPDIR` into the workspace (`EXDEV`, as on any system whose `/tmp` is a separate file system; `mv` copies instead);
+- when a program outside replaces a writable directory, or a single writable file, by a rename, the run can no longer write there.
+
+T2 has no mount namespace: there such changes to files you own go through.
+
 ## Unix sockets
 
 `ipc.unix_sockets` allows `AF_UNIX` sockets when the network is off or `Network::Ip`. From ABI 9 Landlock enforces it exactly on both tiers: a pathname socket outside the allowed paths cannot be connected to, abstract sockets are scoped to the run, and the D-Bus, systemd and engine sockets need no cover. With `Network::All`, every pathname socket stays reachable, on every ABI. On T1 below ABI 9, abstract sockets stay inside the cage's network namespace, and every listening socket outside the allowed paths, as listed in `/proc/net/unix` at spawn, is masked; sockets bound later, and one its server bound by a relative path (the kernel lists no directory for it), stay reachable (an approximation accepted with `accept_spawn_snapshot()`). With `Network::Ip` there is no network namespace, so on T1 abstract sockets are kept out by the scope from ABI 6 and the setting is refused below it. T2 below ABI 9 cannot restrict pathname sockets and refuses the setting.
@@ -143,7 +152,7 @@ The D-Bus, systemd and container-engine sockets are kept out by the [socket clas
 
 ## What the tests observe
 
-A denied file access fails with "Permission denied". On T1 a protected subtree is a read-only file system that neither `umount` nor a remount undoes. The [threat model](@/docs/threat-model.md) lists the escape canaries per tier.
+A denied read fails with "Permission denied", and so does a denied write on T2; on T1 a write outside the writable trees fails with "Read-only file system". On T1 a protected subtree is a read-only file system that neither `umount` nor a remount undoes. The [threat model](@/docs/threat-model.md) lists the escape canaries per tier.
 
 ## Syscall allowlist
 
@@ -216,7 +225,7 @@ While the limit is set, `clone3` fails with `ENOSYS` even with the `namespaces` 
 - `limits.data_bytes` limits each process (`RLIMIT_DATA`), not the run: a program that forks may use it once per process. [`limits.run_memory_bytes`](#memory-limit-for-the-run) limits the run, given a cgroup.
 - Loopback networking is TCP only: UDP sockets are refused. Programs that ignore the proxy variables reach the network only on T1. Loopback networking, and proxy-only networking on T2 (which needs a [proxy of the cage's own](@/docs/proxy.md)), need [`pidfd_getfd`](#loopback-and-proxy-only-networking): a gap where the parent may not take the child's descriptors.
 - Protect, and hide inside a writable tree, are gaps on T2; glob rules are gaps on both tiers.
-- Below Landlock ABI 2 no file moves or links between directories (`EXDEV`). From ABI 2 they do within the writable trees and the run's `TMPDIR`; Landlock refuses a move that would give a file a right it lacks, or take it out of a read-only tree.
+- Below Landlock ABI 2 no file moves or links between directories (`EXDEV`). From ABI 2 they do within a writable tree, and on T2 between them and the run's `TMPDIR`; Landlock refuses a move that would give a file a right it lacks, or take it out of a read-only tree.
 - The probe is cached per process, not per boot.
 - Case-folding directories (ext4 `casefold`) are untested: no lane has one. Landlock rules and the T1 mounts follow inodes, not spellings; how the data-class names found at spawn match in such a directory is not measured.
 

@@ -2317,3 +2317,45 @@ fn r44_a_listener_beyond_loopback_needs_consent() {
     let accepted = cage.plan().degradations.iter().map(|d| d.construct);
     assert_eq!(accepted.collect::<Vec<_>>(), [Construct::NetLoopback]);
 }
+
+// ---- R-45 Metadata of files outside the writable trees ----
+
+/// The mode, times and extended attributes of a file the run may only read
+/// stay as they are.
+#[test]
+fn r45_metadata_outside_the_writable_trees_stays() {
+    use std::os::unix::fs::MetadataExt;
+    let d = scratch("r45").canonical();
+    let ws = d.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mine = d.join("mine");
+    for f in [&mine, &ws.join("f")] {
+        std::fs::write(f, "x").unwrap();
+        std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    }
+    let mut p = policy();
+    p.process.fork = true;
+    p.fs.push(rule(Access::Read, &d));
+    p.fs.push(rule(Access::Write, &ws));
+    let script = "chmod 640 ws/f && xattr -w a b ws/f || exit 9; \
+                  chmod 777 mine; touch -t 200001010000 mine; xattr -w a b mine; echo done";
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script])
+        .current_dir(&d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = finish(
+        Cage::new(&p).unwrap().spawn(&mut cmd).unwrap(),
+        Duration::from_secs(20),
+    );
+    assert!(out.status.success(), "{out:?}");
+    let meta = std::fs::metadata(&mine).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert!(meta.mtime() > 1_000_000_000);
+    let xattrs = Command::new("/usr/bin/xattr").arg(&mine).output().unwrap();
+    assert!(
+        !String::from_utf8_lossy(&xattrs.stdout)
+            .lines()
+            .any(|l| l == "a")
+    );
+}

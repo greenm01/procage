@@ -1269,12 +1269,20 @@ impl Cage {
                     introduced = Some(ours);
                     Some(sys::Introduce::new(childs))
                 };
+                let mut mounts = spawn::mounts(&self.plan, &self.declared, &covers)?;
+                let mut trees = None;
+                if let Some(mut open) = spawn::writable_mounts(&writable)? {
+                    trees = Some(sys::Trees::of(&open));
+                    open.append(&mut mounts);
+                    mounts = open;
+                }
                 Some(sys::Isolate {
                     introduce,
                     flags: probe::T1_NAMESPACES | net | pid,
                     uid_map: spawn::id_map(uid),
                     gid_map: spawn::id_map(gid),
-                    mounts: spawn::mounts(&self.plan, &self.declared, &covers)?.into(),
+                    mounts: mounts.into(),
+                    trees,
                 })
             }
             None => None,

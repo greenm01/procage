@@ -60,6 +60,12 @@ All notable changes to procage are listed here. The format follows
 - **Linux: `prlimit` on the user's other processes** could end them, and
   below Landlock ABI 9 a datagram socket pair reached Unix sockets that the
   policy refused.
+- **Linux: a caged command could change the mode, times and attributes of any
+  file you own** (`chmod 777 ~`, `touch`), which Landlock has no right for. On
+  tier T1 everything outside the writable trees is now read-only; a write there
+  fails with "Read-only file system", and a file cannot be renamed from one
+  writable tree into another (`EXDEV`). Tier T2 cannot prevent it, and the
+  threat model says so (R-45).
 - **A caged command could abort its caller** by nesting directories in its
   private temporary directory: the clean-up overflowed the stack (Linux, and
   most easily under Node.js), or took minutes (macOS).
