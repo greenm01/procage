@@ -90,7 +90,10 @@ impl Failure {
                 message = stripped.trim_end().to_string();
             }
         }
-        Failure { message, hint }
+        Failure {
+            message,
+            hint: hint.map(|h| crate::target::command_terms(&h)),
+        }
     }
 
     /// As text for standard error: `procage[ COMMAND]: message`, then

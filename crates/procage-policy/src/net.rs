@@ -32,6 +32,8 @@ fn public_v4(a: Ipv4Addr) -> bool {
         || a.is_multicast()
         || a.is_broadcast()
         || a.is_documentation()
+        // Azure's platform services (WireServer), reachable from every VM.
+        || a.octets() == [168, 63, 129, 16]
         || b0 == 0
         // Shared address space (carrier-grade NAT).
         || (b0 == 100 && (b1 & 0xc0) == 64)

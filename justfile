@@ -285,8 +285,8 @@ planning-paths:
     echo "==> gate: planning-paths"
     published=(crates bindings site Cargo.toml deny.toml README.md SECURITY.md CHANGELOG.md)
     [[ -d .github ]] && published+=(.github)
-    if grep -rnIE --exclude-dir=target --exclude-dir=node_modules '(concepts|specs|\.specify)[/]' "${published[@]}"; then
-        echo "planning paths cited in the published tree" >&2; exit 1
+    if grep -rnIE --exclude-dir=target --exclude-dir=node_modules '(concepts|specs|\.specify)[/]|\b(spec|record) [0-9]{3}\b|\b(FR|SC|SR)-[0-9]{3}\b|\bconstitution\b' "${published[@]}"; then
+        echo "planning documents cited in the published tree" >&2; exit 1
     fi
 
 # The workflows hold least privilege, and the README's lane table names

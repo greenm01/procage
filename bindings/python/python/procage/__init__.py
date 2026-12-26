@@ -20,6 +20,7 @@ https://hupe1980.github.io/procage/docs/python/ for the API and its limits.
 import asyncio
 import atexit
 import errno
+import inspect
 import io
 import json
 import os
@@ -31,6 +32,7 @@ from importlib.metadata import PackageNotFoundError, version as _version
 from typing import (
     Any,
     AsyncIterator,
+    Awaitable,
     BinaryIO,
     Callable,
     Literal,
@@ -77,6 +79,7 @@ __all__ = [
     "Run",
     "SpawnError",
     "Suggestion",
+    "TimeoutExpired",
     "UnsupportedError",
     "Violation",
     "ViolationStream",
@@ -93,6 +96,23 @@ Error.hint = None  # type: ignore[attr-defined]
 CapabilityGapError.gaps = property(  # type: ignore[attr-defined]
     lambda self: self.args[1] if len(self.args) > 1 else []
 )
+
+CapabilityGapError.__str__ = lambda self: str(self.args[0]) if self.args else ""  # type: ignore[method-assign]
+
+
+class TimeoutExpired(Error, TimeoutError):
+    """The command did not end within the `timeout` of `run` or `run_async`,
+    and the run was ended. `result` is what it did until then."""
+
+    result: "Completed"
+
+    def __new__(cls, message: str, result: "Completed") -> "TimeoutExpired":
+        return super().__new__(cls, message)
+
+    def __init__(self, message: str, result: "Completed") -> None:
+        super().__init__(message)
+        self.result = result
+
 
 # ---- Plain data, typed (the values are dicts, as JSON gives them) ----
 
@@ -230,6 +250,27 @@ def _end_every_run() -> None:
         r.close()
 
 
+def _on_loop(decide: Any, timeout: float) -> Callable[[Flow], bool]:
+    """An `async def` decider as a plain one, run on the running loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        raise TypeError(
+            "an async decide runs on the event loop: make the Cage inside one, or pass a "
+            "plain function"
+        ) from None
+
+    def ask(flow: Flow) -> bool:
+        answer = asyncio.run_coroutine_threadsafe(decide(flow), loop)
+        try:
+            return answer.result(timeout)
+        except TimeoutError:
+            answer.cancel()
+            raise
+
+    return ask
+
+
 class Cage:
     """A prepared policy; spawn any number of runs from it, from any thread.
 
@@ -262,7 +303,16 @@ class Cage:
     (recorded in the violations), and the next flow asks again. Addresses
     that are not public are refused unasked; `decide_local=True` offers it
     loopback, private and unique local ones and `localhost` too (this
-    host's), but no other name that resolves to one.
+    host's), but no other name that resolves to one. An `async def` runs on
+    the event loop the cage was made on, which must stay free to run it: use
+    `run_async`, not `run`.
+
+    `walk_limit` is how many entries of the writable trees a run may visit
+    to find the files it must protect (1,000,000). `link_exempt` lists trees
+    whose protected files may have another name (a hard link), such as a
+    clone's `.git/objects`. `output_limit` is how many bytes of each stream
+    `Run.communicate` and `run` keep (64 MiB); `truncated` says when there
+    was more.
     """
 
     def __init__(
@@ -276,10 +326,17 @@ class Cage:
         policy_in_receipt: bool = False,
         cgroup: str | os.PathLike[str] | None = None,
         profile_cache: str | os.PathLike[str] | None = None,
-        decide: Callable[[Flow], bool] | None = None,
+        decide: Callable[[Flow], bool | Awaitable[bool]] | None = None,
         decide_timeout: float = 30.0,
         decide_local: bool = False,
+        walk_limit: int | None = None,
+        link_exempt: Sequence[StrPath] = (),
+        output_limit: int = 64 << 20,
     ) -> None:
+        if inspect.iscoroutinefunction(decide) or inspect.iscoroutinefunction(
+            getattr(decide, "__call__", None)
+        ):
+            decide = _on_loop(decide, decide_timeout)
         self._native = _native.Cage(
             policy,
             violations=violations,
@@ -292,6 +349,9 @@ class Cage:
             decide=decide,
             decide_timeout=decide_timeout,
             decide_local=decide_local,
+            walk_limit=walk_limit,
+            link_exempt=[os.fspath(p) for p in link_exempt],
+            output_limit=output_limit,
         )
 
     @property
@@ -580,13 +640,22 @@ class Run:
     def communicate(
         self, input: bytes | None = None, timeout: float | None = None
     ) -> tuple[bytes | None, bytes | None]:
-        """Writes `input`, reads standard output and error to the end and
-        waits; `(stdout, stderr)`, `None` for a stream that is not a pipe.
-        A stream already taken as a stream raises `Error`."""
+        """Writes `input`, reads standard output and error and waits for the
+        exit; `(stdout, stderr)`, `None` for a stream that is not a pipe. The
+        run ends with the command: a process it left behind is killed. A
+        stream already taken as a stream raises `Error`. After a
+        `TimeoutError` the run goes on, and a later call gives all of its
+        output."""
         self._collectable(input)
         out, err = self._native.communicate(input, timeout)
         self.returncode = self._native.poll()
         return out, err
+
+    @property
+    def truncated(self) -> bool:
+        """Whether `communicate` dropped output past the cage's
+        `output_limit`."""
+        return self._native.truncated
 
     async def communicate_async(
         self, input: bytes | None = None, timeout: float | None = None
@@ -727,6 +796,8 @@ class Completed:
     stderr: bytes | str | None
     violations: list[Violation] = field(default_factory=list)
     receipt: Receipt | None = None
+    truncated: bool = False
+    """Output past the cage's `output_limit` was dropped."""
 
     def check_returncode(self) -> None:
         """Raises `subprocess.CalledProcessError` for a non-zero exit."""
@@ -773,10 +844,21 @@ def _completed(
         stderr=err if not text or err is None else err.decode(errors="replace"),
         violations=r.violations(),
         receipt=r.receipt(),
+        truncated=r.truncated,
     )
     if check:
         done.check_returncode()
     return done
+
+
+def _expired(r: Run, argv: list[str], text: bool, timeout: float | None) -> TimeoutExpired:
+    """Ends a run whose time is up; the error with what it did until then."""
+    r.kill()
+    out, err = r.communicate()
+    return TimeoutExpired(
+        f"the run did not end within {timeout} s",
+        _completed(r, argv, out, err, text, False),
+    )
 
 
 def run(
@@ -794,15 +876,15 @@ def run(
     decodes the output (UTF-8), `check=True` raises
     `subprocess.CalledProcessError` for a non-zero exit, `shell=True` runs
     one command line with `/bin/sh -c`. On a timeout the run is ended and
-    `TimeoutError` raised. `decide`, `decide_timeout` and `decide_local` go to
+    `TimeoutExpired` (a `TimeoutError`) raised; its `result` holds the
+    output until then. `decide`, `decide_timeout` and `decide_local` go to
     `Cage` (with a policy); other keywords go to `Cage.spawn`."""
     cage, data = _prepare(policy, input, spawn)
     with cage.spawn(args, shell=shell, **spawn) as r:
         try:
             out, err = r.communicate(data, timeout)
         except TimeoutError:
-            r.kill()
-            raise
+            raise _expired(r, _argv(args, shell), text, timeout) from None
         return _completed(r, _argv(args, shell), out, err, text, check)
 
 
@@ -826,6 +908,7 @@ async def run_async(
         try:
             out, err = await r.communicate_async(data, timeout)
         except TimeoutError:
-            r.kill()
-            raise
+            raise await asyncio.to_thread(
+                _expired, r, _argv(args, shell), text, timeout
+            ) from None
         return await asyncio.to_thread(_completed, r, _argv(args, shell), out, err, text, check)

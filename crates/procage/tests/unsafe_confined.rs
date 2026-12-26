@@ -1,5 +1,5 @@
-//! `unsafe` code exists only in `src/macos/sys.rs`, `src/linux/sys.rs` and the command's
-//! `src/bin/procage/sys.rs`, and every use there has a `// SAFETY:` comment in the comment block
+//! `unsafe` code exists only in `src/macos/sys.rs`, `src/linux/sys.rs`,
+//! `src/unix/sys.rs` and the command's `src/bin/procage/sys.rs`, and every use there has a `// SAFETY:` comment in the comment block
 //! directly above it.
 
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ fn unsafe_is_confined_to_the_sys_modules_with_safety_comments() {
     let sys = [
         root.join("src/macos/sys.rs"),
         root.join("src/linux/sys.rs"),
+        root.join("src/unix/sys.rs"),
         root.join("src/bin/procage/sys.rs"),
     ];
     let mut files = Vec::new();

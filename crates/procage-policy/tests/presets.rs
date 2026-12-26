@@ -68,7 +68,7 @@ fn presets_carry_their_tag_and_the_full_tier() {
 
 #[test]
 fn the_class_lists_are_pinned() {
-    assert_eq!(presets::SECRETS_HOME.len(), 20);
+    assert_eq!(presets::SECRETS_HOME.len(), 32);
     assert_eq!(presets::HANDOFF_ANYWHERE.len(), 76);
     assert_eq!(
         presets::HANDOFF_HOME,
@@ -76,6 +76,7 @@ fn the_class_lists_are_pinned() {
             ".cargo/bin",
             ".local/bin",
             ".ssh/config",
+            ".claude.json",
             ".codeium/windsurf/hooks.json",
             ".codeium/windsurf/mcp_config.json",
             ".config/devin/config.json",
@@ -169,23 +170,35 @@ fn the_linux_class_lists_are_pinned() {
         presets::SECRETS_HOME_LINUX,
         [
             ".aws",
+            ".azure",
+            ".cargo/credentials",
             ".cargo/credentials.toml",
+            ".claude/.credentials.json",
+            ".codex/auth.json",
             ".config/BraveSoftware",
             ".config/chromium",
+            ".config/containers/auth.json",
             ".config/gcloud",
             ".config/gh",
+            ".config/git/credentials",
             ".config/google-chrome",
             ".config/microsoft-edge",
             ".docker/config.json",
+            ".gem/credentials",
             ".git-credentials",
             ".gnupg",
             ".kube",
             ".local/share/keyrings",
+            ".local/share/opencode/auth.json",
+            ".local/share/opencode/mcp-auth.json",
             ".mozilla",
             ".netrc",
+            ".npmrc",
             ".password-store",
+            ".pgpass",
             ".pypirc",
             ".ssh",
+            ".terraform.d/credentials.tfrc.json",
         ]
     );
     assert_eq!(
@@ -259,14 +272,16 @@ fn presets_keep_descendants_in_the_run() {
 }
 
 /// The presets that declare the `tmpdir` grant accept exactly the tmpdir
-/// approximation, by name, in the policy; `minimal` accepts nothing.
+/// approximation, by name, in the policy, and `build` its loopback listeners
+/// on macOS; `minimal` accepts nothing.
 #[test]
-fn presets_accept_only_the_tmpdir_approximation() {
+fn presets_accept_only_what_their_grants_need() {
     for (name, p) in all() {
         let tmpdir = p.grants.iter().any(|g| g.name.as_str() == TMPDIR_GRANT);
         let expected: std::collections::BTreeSet<Construct> = tmpdir
             .then_some(Construct::GrantTmpdir)
             .into_iter()
+            .chain((name == "build").then_some(Construct::NetLoopback))
             .collect();
         assert_eq!(p.accept, expected, "{name}");
     }
@@ -281,6 +296,7 @@ fn presets_differ_only_by_their_additions() {
     assert_eq!(same.net, Network::Loopback(Ports::Any));
     assert_eq!(same.ipc.unix_sockets, std::slice::from_ref(&w));
     same.net = Network::None;
+    assert!(same.accept.remove(&Construct::NetLoopback));
     same.ipc.unix_sockets.clear();
     same.preset = Some(PresetTag::new("agent_workspace"));
     assert_eq!(same, agent_workspace(&w));

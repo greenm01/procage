@@ -90,7 +90,7 @@ impl Default for CageOptions {
             link_audit: crate::LinkAudit::Refuse,
             link_exempt: Vec::new(),
             handoff_audit: false,
-            walk_limit: 200_000,
+            walk_limit: 1_000_000,
             output_limit: OUTPUT_LIMIT,
             #[cfg(target_os = "macos")]
             profile_cache: None,
@@ -194,7 +194,7 @@ impl CageOptions {
 
     /// These options with audit walks (and, on Linux, the search for
     /// hard-deny paths under writable trees) of at most `limit` entries
-    /// (default 200,000).
+    /// (default 1,000,000).
     pub fn with_walk_limit(mut self, limit: usize) -> Self {
         self.walk_limit = limit;
         self

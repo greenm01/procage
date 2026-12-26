@@ -111,6 +111,10 @@ pub struct Consent {
     pub cgroup: Option<std::ffi::OsString>,
     /// `--profile-cache`: where compiled profiles are kept (macOS).
     pub profile_cache: Option<std::path::PathBuf>,
+    /// `--walk-limit`: how many entries a spawn may visit.
+    pub walk_limit: Option<usize>,
+    /// `--link-exempt`: trees whose files may have other names.
+    pub link_exempt: Vec<std::path::PathBuf>,
 }
 
 impl Consent {
@@ -126,6 +130,12 @@ impl Consent {
         let mut options = procage::CageOptions::default().with_lower(self.lower_options());
         if let Some(dir) = &self.profile_cache {
             options = options.with_profile_cache(dir);
+        }
+        if let Some(limit) = self.walk_limit {
+            options = options.with_walk_limit(limit);
+        }
+        for path in &self.link_exempt {
+            options = options.with_link_exemption(path);
         }
         #[cfg(target_os = "linux")]
         if let Some(dir) = &self.cgroup {
@@ -161,14 +171,55 @@ pub fn lift_of(policy: &Policy, gap: &CapabilityGap, options: &LowerOptions) -> 
     matches!(gap.target, Target::Linux { .. }).then(|| lift(policy, gap, options, DEFAULT_ABI))
 }
 
-/// A lift (or a sentence ending in one) in the command's terms: the
-/// library's words, with the spawn snapshot named by the argument that
-/// accepts it.
-pub fn command_terms(text: &str) -> String {
-    text.replace(
+/// What the library's texts name as Rust calls, and the argument that is
+/// the same for the command (nothing, where the command has none).
+const TERMS: [(&str, &str); 14] = [
+    (
         "with the spawn snapshot accepted",
         "with --accept spawn-snapshot",
-    )
+    ),
+    ("CageOptions::with_walk_limit", "--walk-limit"),
+    ("CageOptions::with_link_exemption", "--link-exempt"),
+    (
+        "; or choose LinkAudit::Report or LinkAudit::Off (lifts a protection)",
+        "",
+    ),
+    (
+        "set another on the command with current_dir",
+        "name another with -C",
+    ),
+    (
+        "set PATH on the command",
+        "let the policy's environment pass PATH",
+    ),
+    ("Cage::explain names", "procage explain names"),
+    (
+        "accept the gaps with Cage::fit",
+        "accept them with --relax or --accept",
+    ),
+    (
+        "the policy's `grants`, or bind",
+        "the policy's grants, or bind",
+    ),
+    ("use Cage::spawn, or bind", "bind"),
+    ("Network::Loopback", "a loopback network"),
+    ("or use Exec::Granted", "or set \"exec\" to \"granted\""),
+    (
+        ", or choose tier T2 with linux::CageOptionsExt::with_tier",
+        "",
+    ),
+    (
+        "; or raise the limit with macos::CageOptionsExt::with_compile_limit (libsandbox may \
+         abort a very large compile)",
+        "",
+    ),
+];
+
+/// One of the library's texts (a lift, a hint) in the command's terms.
+pub fn command_terms(text: &str) -> String {
+    TERMS.iter().fold(text.to_string(), |t, (rust, command)| {
+        t.replace(rust, command)
+    })
 }
 
 /// A lift as JSON; `null` off Linux.
@@ -245,6 +296,23 @@ pub fn relaxed_json(r: &Relaxed) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No hint a command can meet names a Rust call.
+    #[test]
+    fn hints_speak_the_commands_language() {
+        let errors = include_str!("../../../tests/golden/errors.txt");
+        // Only a Rust program meets these: how to call the library itself,
+        // and gaps, which `gap_lines` words.
+        let rust_only = ["Cage::exec", "spawn_async", "EnvPolicy::", "proxy` feature"];
+        let gaps = ["LowerOptions::"];
+        for line in errors.lines().filter(|l| l.contains("hint: ")) {
+            let said = command_terms(line);
+            assert!(
+                !said.contains("::") || rust_only.iter().chain(&gaps).any(|r| line.contains(r)),
+                "{said}"
+            );
+        }
+    }
 
     #[test]
     fn targets_round_trip() {

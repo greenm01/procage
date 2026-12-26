@@ -706,8 +706,7 @@ const PROC_UID_ONLY: u32 = 4;
 /// The ids of the processes running with the caller's effective uid, as
 /// [`live_of_user`] compares (`pbi_uid`). `Err` carries errno.
 pub(crate) fn user_pids() -> Result<Vec<libc::pid_t>, i32> {
-    // SAFETY: geteuid is a system call without arguments.
-    let uid = unsafe { libc::geteuid() };
+    let uid = euid();
     let mut buf = vec![0 as libc::pid_t; 1024];
     loop {
         let bytes = c_int::try_from(std::mem::size_of_val(buf.as_slice())).unwrap_or(c_int::MAX);
@@ -735,9 +734,7 @@ pub(crate) fn live_of_user(pid: libc::pid_t) -> bool {
     let buf = (&raw mut info).cast();
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
     let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, buf, size) };
-    // SAFETY: getuid is a system call without arguments.
-    let uid = unsafe { libc::getuid() };
-    n == size && info.pbi_uid == uid && info.pbi_status != libc::SZOMB
+    n == size && info.pbi_uid == euid() && info.pbi_status != libc::SZOMB
 }
 
 /// Whether the volume holding the existing path `path` tells names apart
@@ -750,12 +747,6 @@ pub(crate) fn case_sensitive(path: &CStr) -> Option<bool> {
         0 => Some(false),
         _ => None,
     }
-}
-
-/// The real uid.
-pub(crate) fn uid() -> u32 {
-    // SAFETY: getuid is a system call without arguments.
-    unsafe { libc::getuid() }
 }
 
 /// Opens the directory `path` for a bulk read: `O_NOFOLLOW`, so a

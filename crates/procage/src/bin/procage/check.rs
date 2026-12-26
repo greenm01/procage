@@ -46,8 +46,8 @@ fn parse(args: &mut Args) -> Result<CheckArgs, Usage> {
     Ok(out)
 }
 
-/// `--relax`, `--accept`, `--cgroup` and `--profile-cache`; `false` for any
-/// other flag.
+/// `--relax`, `--accept`, `--cgroup`, `--profile-cache`, `--walk-limit` and
+/// `--link-exempt`; `false` for any other flag.
 pub fn consent_flag(
     args: &mut Args,
     name: &str,
@@ -81,6 +81,22 @@ pub fn consent_flag(
             let dir = std::path::absolute(&dir)
                 .map_err(|e| args.usage(format!("--profile-cache {}: {e}", dir.display())))?;
             consent.profile_cache = Some(dir);
+        }
+        "--walk-limit" => {
+            if consent.walk_limit.is_some() {
+                return Err(args.usage("--walk-limit is given twice"));
+            }
+            let v = args.text(name, inline)?;
+            let limit = v.parse().map_err(|_| {
+                args.usage(format!("--walk-limit takes a number of entries, got {v}"))
+            })?;
+            consent.walk_limit = Some(limit);
+        }
+        "--link-exempt" => {
+            let path = args.value(name, inline)?;
+            let path = std::path::absolute(&path)
+                .map_err(|e| args.usage(format!("--link-exempt {}: {e}", path.display())))?;
+            consent.link_exempt.push(path);
         }
         _ => return Ok(false),
     }

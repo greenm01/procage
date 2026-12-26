@@ -17,12 +17,18 @@ no dependencies. Every platform runs the binding's tests in CI from the
 packed package, on Node.js 22.12 and 26.
 
 ```ts
-import { Policy, run } from "procage";
+import { Cage, Policy, run } from "procage";
 
 const policy = Policy.preset("agent_workspace", { workspace: "/abs/project" });
-const done = await run(policy, "npm test", { shell: true, timeout: 600_000 });
+const cage = new Cage(policy, { violations: true, acceptSpawnSnapshot: true });
+const done = await run(cage, "npm test", { shell: true, timeout: 600_000 });
 console.log(done.exitCode, done.stdout, done.violations);
 ```
+
+`acceptSpawnSnapshot` matters on Linux only: the protected files of a writable
+workspace are the ones there when the run starts. A Linux host without
+unprivileged user namespaces cannot protect them at all and says so;
+`relax: ["waive:trust-handoff"]` accepts that. `agent_readonly` needs neither.
 
 `agent_workspace` lets the command read and write the workspace (the
 policy's `workdir`, where its runs start; `policy.workspace` reads it), run the system's programs and nothing else: no
@@ -48,12 +54,12 @@ const done = await run(policyOrCage, ["git", "status"], {
   cwd,            // default: the policy's workdir (a preset's workspace)
   env: { CI: 1 }, // the only variables set explicitly; process.env is never copied
   input: "…",     // written to standard input
-  timeout: 60_000,          // ms; then the run is ended: TimeoutError
+  timeout: 60_000,          // ms; then the run is ended: TimeoutError (with .result)
   signal: controller.signal, // aborting ends the run
   check: true,              // non-zero exit: ExitError (with .result)
   encoding: "buffer",       // default "utf8"
 });
-// { command, exitCode, signal, stdout, stderr, violations, receipt }
+// { command, exitCode, signal, stdout, stderr, violations, receipt, truncated }
 ```
 
 A string command needs `shell: true` (`/bin/sh -c`). Paths may be strings

@@ -8,20 +8,19 @@
 //! bindings' shared crate, so Python and Node.js give the same answers.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use procage::policy::path::AbsPath;
 use procage::policy::{self as pp, LowerError};
 use procage::{CageError, CageOptions, Child, SpawnArgs, Violation};
-use procage_bindings::{self as common, Next, Spelling};
+use procage_bindings::{self as common, Collecting, Next, Spelling};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
@@ -102,6 +101,7 @@ fn lower_error(py: Python<'_>, e: &LowerError) -> PyErr {
 
 /// `err` with its `hint` attribute: what to do about it, or `None`.
 fn hinted(py: Python<'_>, err: PyErr, hint: Option<String>) -> PyErr {
+    let hint = hint.map(|h| common::hint(&h, Spelling::Python));
     if let Err(e) = err.value(py).setattr("hint", hint) {
         return e;
     }
@@ -142,11 +142,10 @@ fn io_error(py: Python<'_>, e: std::io::Error) -> PyErr {
 
 /// `path` as an absolute path; a trailing slash (not the root's) is
 /// dropped, so `"/abs/project/"` names the project.
-fn abs(path: &std::path::Path, what: &str) -> PyResult<AbsPath> {
+fn abs(path: &std::path::Path, what: &str) -> Result<AbsPath, String> {
     let bytes = path.as_os_str().as_encoded_bytes();
     let end = bytes.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
-    AbsPath::new(&bytes[..end])
-        .map_err(|e| PolicyError::new_err(format!("{what} {}: {e}", path.display())))
+    AbsPath::new(&bytes[..end]).map_err(|e| format!("{what} {}: {e}", path.display()))
 }
 
 /// A policy: from a preset or from the versioned JSON format.
@@ -162,20 +161,13 @@ impl Policy {
     #[staticmethod]
     #[pyo3(signature = (name, workspace=None))]
     fn preset(name: &str, workspace: Option<PathBuf>) -> PyResult<Policy> {
-        use pp::presets;
-        let root = || -> PyResult<AbsPath> {
+        let inner = common::preset(name, || {
             let path = workspace
                 .as_deref()
-                .ok_or_else(|| PolicyError::new_err(format!("preset {name} needs a workspace")))?;
+                .ok_or_else(|| format!("preset {name} needs a workspace"))?;
             abs(path, "workspace")
-        };
-        let inner = match name {
-            "minimal" => presets::minimal(),
-            "agent_readonly" => presets::agent_readonly(&root()?),
-            "agent_workspace" => presets::agent_workspace(&root()?),
-            "build" => presets::build(&root()?),
-            _ => return Err(PolicyError::new_err(format!("no preset {name}"))),
-        };
+        })
+        .map_err(PolicyError::new_err)?;
         Ok(Policy { inner })
     }
 
@@ -386,12 +378,13 @@ struct Cage {
     inner: procage::Cage,
     relaxed: Vec<String>,
     new_pty: bool,
+    output_limit: usize,
 }
 
 #[pymethods]
 impl Cage {
     #[new]
-    #[pyo3(signature = (policy, *, violations=false, relax=Vec::new(), accept_spawn_snapshot=false, allow=Vec::new(), policy_in_receipt=false, cgroup=None, profile_cache=None, decide=None, decide_timeout=30.0, decide_local=false))]
+    #[pyo3(signature = (policy, *, violations=false, relax=Vec::new(), accept_spawn_snapshot=false, allow=Vec::new(), policy_in_receipt=false, cgroup=None, profile_cache=None, decide=None, decide_timeout=30.0, decide_local=false, walk_limit=None, link_exempt=Vec::new(), output_limit=common::OUTPUT_LIMIT))]
     #[allow(clippy::too_many_arguments, reason = "the keyword arguments of Cage()")]
     fn new(
         py: Python<'_>,
@@ -406,11 +399,15 @@ impl Cage {
         decide: Option<Py<PyAny>>,
         decide_timeout: f64,
         decide_local: bool,
+        walk_limit: Option<usize>,
+        link_exempt: Vec<PathBuf>,
+        output_limit: usize,
     ) -> PyResult<Cage> {
         let lower =
             common::lower_options(accept_spawn_snapshot, &allow).map_err(PolicyError::new_err)?;
         let mut options =
             common::with_cgroup(CageOptions::default().with_lower(lower), cgroup.as_deref());
+        options = common::with_walks(options, walk_limit, &link_exempt);
         if violations {
             options = options.with_violations();
         }
@@ -451,6 +448,7 @@ impl Cage {
                 inner,
                 relaxed: Vec::new(),
                 new_pty,
+                output_limit,
             });
         }
         let named = common::relax(&relax).map_err(PolicyError::new_err)?;
@@ -461,6 +459,7 @@ impl Cage {
             inner,
             relaxed: taken.iter().map(ToString::to_string).collect(),
             new_pty,
+            output_limit,
         })
     }
 
@@ -545,6 +544,9 @@ impl Cage {
         Ok(Run {
             pid: child.id(),
             child: Mutex::new(Some(child)),
+            collecting: Mutex::new(None),
+            truncated: AtomicBool::new(false),
+            output_limit: self.output_limit,
             stream_taken: Mutex::new(false),
         })
     }
@@ -555,36 +557,32 @@ impl Cage {
 #[pyclass(frozen, module = "procage._native")]
 struct Run {
     pid: u32,
-    child: Mutex<Option<Child>>,
+    child: common::Shared,
+    /// The output `communicate` is reading, kept when it timed out.
+    collecting: Mutex<Option<Collecting>>,
+    truncated: AtomicBool,
+    output_limit: usize,
     stream_taken: Mutex<bool>,
 }
 
 impl Run {
     fn with<T>(&self, f: impl FnOnce(&mut Child) -> T) -> PyResult<T> {
-        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_mut() {
-            Some(child) => Ok(f(child)),
-            None => Err(Error::new_err("the run is closed")),
-        }
+        common::with(&self.child, f).map_err(closed)
     }
+}
 
-    /// Polls until the child exits or `timeout` passes; the lock on the
-    /// handle is held only per poll, so `kill` gets through.
-    fn wait_for(&self, timeout: Option<f64>) -> PyResult<Option<i32>> {
-        let start = Instant::now();
-        loop {
-            let status = self.with(|c| c.try_wait())?;
-            match status {
-                Ok(Some(status)) => return Ok(Some(code(status))),
-                Ok(None) => {}
-                Err(e) => return Err(Python::attach(|py| io_error(py, e))),
-            }
-            if timeout.is_some_and(|t| start.elapsed() >= Duration::from_secs_f64(t)) {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
+fn closed(_: common::Closed) -> PyErr {
+    Error::new_err("the run is closed")
+}
+
+/// A timeout in seconds.
+fn seconds(timeout: Option<f64>) -> PyResult<Option<Duration>> {
+    common::timeout(timeout, Duration::from_secs(1)).map_err(PyValueError::new_err)
+}
+
+fn timed_out(timeout: Option<f64>) -> PyErr {
+    let timeout = timeout.unwrap_or_default();
+    PyTimeoutError::new_err(format!("the run did not end within {timeout} s"))
 }
 
 /// The exit code, or minus the signal number, as Python's subprocess does.
@@ -597,12 +595,6 @@ fn code(status: std::process::ExitStatus) -> i32 {
 
 /// Standard output and error read by `communicate`.
 type Streams<'py> = (Option<Bound<'py, PyBytes>>, Option<Bound<'py, PyBytes>>);
-
-fn read_all(mut r: impl Read) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = r.read_to_end(&mut out);
-    out
-}
 
 #[pymethods]
 impl Run {
@@ -622,9 +614,12 @@ impl Run {
     /// Waits for the child's exit; `TimeoutError` after `timeout` seconds.
     #[pyo3(signature = (timeout=None))]
     fn wait(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<i32> {
-        py.detach(|| self.wait_for(timeout))?.ok_or_else(|| {
-            PyTimeoutError::new_err(format!("the run did not end within {timeout:?} s"))
-        })
+        let limit = seconds(timeout)?;
+        py.detach(|| common::wait_for(&self.child, limit))
+            .map_err(closed)?
+            .map_err(|e| io_error(py, e))?
+            .map(code)
+            .ok_or_else(|| timed_out(timeout))
     }
 
     /// Ends the run: kills the child and every process of the run.
@@ -634,8 +629,10 @@ impl Run {
     }
 
     /// Writes `input` to standard input (then closes it), reads standard
-    /// output and error to the end and waits; `(stdout, stderr)` as bytes
-    /// (`None` for a stream that is not a pipe).
+    /// output and error and waits for the child's exit, which ends the run;
+    /// `(stdout, stderr)` as bytes (`None` for a stream that is not a pipe).
+    /// After a `TimeoutError` the run goes on and a later call gives all of
+    /// its output.
     #[pyo3(signature = (input=None, timeout=None))]
     fn communicate<'py>(
         &self,
@@ -643,40 +640,33 @@ impl Run {
         input: Option<Vec<u8>>,
         timeout: Option<f64>,
     ) -> PyResult<Streams<'py>> {
-        let (stdin, stdout, stderr) =
-            self.with(|c| (c.take_stdin(), c.take_stdout(), c.take_stderr()))?;
-        let (out, err, ended) = py.detach(|| {
-            let writer = stdin.map(|mut w| {
-                std::thread::spawn(move || {
-                    if let Some(data) = input {
-                        let _ = w.write_all(&data);
-                    }
-                })
-            });
-            let out = stdout.map(|r| std::thread::spawn(move || read_all(r)));
-            let err = stderr.map(|r| std::thread::spawn(move || read_all(r)));
-            let ended = self.wait_for(timeout);
-            if let Some(w) = writer {
-                let _ = w.join();
-            }
-            let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
-                h.map(|h| h.join().unwrap_or_default())
-            };
-            match ended {
-                Ok(Some(_)) => (join(out), join(err), ended),
-                // Readers of a run still going are left to finish with it.
-                _ => (None, None, ended),
-            }
-        });
-        match ended? {
-            Some(_) => Ok((
-                out.map(|b| PyBytes::new(py, &b)),
-                err.map(|b| PyBytes::new(py, &b)),
-            )),
-            None => Err(PyTimeoutError::new_err(format!(
-                "the run did not end within {timeout:?} s"
-            ))),
+        let limit = seconds(timeout)?;
+        let slot = || self.collecting.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = slot().take();
+        let collecting = match kept {
+            Some(collecting) => collecting,
+            None => self.with(|c| Collecting::start(c, input, self.output_limit))?,
+        };
+        let status = py
+            .detach(|| common::finished(&self.child, limit))
+            .map_err(closed)?
+            .map_err(|e| io_error(py, e))?;
+        if status.is_none() {
+            *slot() = Some(collecting);
+            return Err(timed_out(timeout));
         }
+        let done = py.detach(|| collecting.finish());
+        self.truncated.store(done.truncated, Ordering::Relaxed);
+        Ok((
+            done.stdout.map(|b| PyBytes::new(py, &b)),
+            done.stderr.map(|b| PyBytes::new(py, &b)),
+        ))
+    }
+
+    /// Whether `communicate` dropped output past the cage's `output_limit`.
+    #[getter]
+    fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
     }
 
     /// The descriptor of a piped standard stream (`stdin`, `stdout`,
@@ -793,7 +783,10 @@ impl ViolationStream {
     /// `(json, False)`, `(None, False)` when none came in time, or
     /// `(None, True)` at the end.
     fn next(&self, py: Python<'_>, timeout: f64) -> (Option<String>, bool) {
-        let limit = Duration::from_secs_f64(timeout.max(0.0));
+        let limit = seconds(Some(timeout))
+            .ok()
+            .flatten()
+            .unwrap_or(Duration::MAX);
         match py.detach(|| self.next_within(limit)) {
             Next::Item(v) => (Some(common::violation_json(&v).to_string()), false),
             Next::Wait => (None, false),

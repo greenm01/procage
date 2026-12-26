@@ -286,6 +286,7 @@ fn every_allow_has_a_source() {
         }
         let mut p = Policy::default();
         p.net = composite.net.clone();
+        p.accept.clone_from(&composite.accept);
         parts.push(p);
         let mut p = Policy::default();
         p.process = composite.process.clone();

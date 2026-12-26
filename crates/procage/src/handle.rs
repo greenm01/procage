@@ -47,7 +47,7 @@ impl Output {
 }
 
 /// How long the readers may take after the run ended.
-const DRAIN: Duration = Duration::from_secs(2);
+pub(crate) const DRAIN: Duration = Duration::from_secs(2);
 
 /// How long ending a run waits for its killed child to be reaped. A child
 /// still there after that (stuck in the kernel while it exits) is handed to
@@ -143,17 +143,19 @@ impl Child {
 
     /// [`Child::wait_timeout`] on the process itself, std's or tokio's.
     fn wait_for(&mut self, limit: Duration) -> io::Result<Option<ExitStatus>> {
-        let deadline = Instant::now() + limit;
+        // `None`: beyond what the clock can say, so without a limit.
+        let deadline = Instant::now().checked_add(limit);
         let mut pause = Duration::from_millis(1);
         loop {
             if let Some(status) = self.inner_mut().try_wait()? {
                 return Ok(Some(status));
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.map_or(limit, |d| d.saturating_duration_since(Instant::now()));
             if left.is_zero() {
                 return Ok(None);
             }
-            match self.exit_notice(left) {
+            // At most a day at a time: the kernel refuses a timeout of ages.
+            match self.exit_notice(left.min(Duration::from_secs(86_400))) {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e),
                 None => {
@@ -209,6 +211,9 @@ impl Child {
     /// Waits for the child, collecting what it writes to standard output and
     /// error (the streams that were piped), then ends the run and gives the
     /// [`Output`]. Standard input, if piped and not taken, is closed first.
+    /// With a terminal of the run's own (`Tty::NewPty`, unless taken with
+    /// [`take_pty`](Child::take_pty)), what the program writes to it is the
+    /// output's `stdout`.
     pub fn output(self) -> io::Result<Output> {
         self.collect(None)
     }
@@ -223,7 +228,11 @@ impl Child {
     fn collect(mut self, limit: Option<Duration>) -> io::Result<Output> {
         drop(self.take_stdin());
         let cap = self.output_limit();
-        let out = self.take_stdout().map(|s| Reader::start(s, cap));
+        let out = match self.take_stdout() {
+            Some(s) => Some(Reader::start(s, cap)),
+            // Unread, a full terminal would block the program for good.
+            None => self.take_pty().map(|t| Reader::start(t, cap)),
+        };
         let err = self.take_stderr().map(|s| Reader::start(s, cap));
         let timed_out = match limit {
             Some(limit) => self.wait_timeout(limit)?.is_none(),
@@ -274,16 +283,40 @@ impl Child {
     }
 }
 
-/// A thread reading one stream: up to the limit is kept, the rest read and
-/// dropped, so the child never blocks on a full pipe.
-struct Reader {
-    kept: Arc<Mutex<(Vec<u8>, bool)>>,
+/// What a reader kept of one stream, and whether it dropped any of it.
+#[derive(Default)]
+pub(crate) struct Kept {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+impl Kept {
+    /// Keeps `read` up to `cap` bytes in all. The rest is dropped, so the
+    /// child never blocks on a full pipe.
+    pub(crate) fn add(kept: &Mutex<Kept>, read: &[u8], cap: usize) {
+        let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+        let room = cap.saturating_sub(kept.bytes.len());
+        kept.bytes.extend_from_slice(&read[..read.len().min(room)]);
+        kept.cut |= read.len() > room;
+    }
+
+    /// The bytes, and whether they are not all (`open`: the stream did not
+    /// end).
+    pub(crate) fn take(kept: &Mutex<Kept>, open: bool) -> (Vec<u8>, bool) {
+        let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut kept.bytes), kept.cut || open)
+    }
+}
+
+/// A thread reading one stream.
+pub(crate) struct Reader {
+    kept: Arc<Mutex<Kept>>,
     done: mpsc::Receiver<io::Result<()>>,
 }
 
 impl Reader {
-    fn start(mut stream: impl Read + Send + 'static, cap: usize) -> Reader {
-        let kept = Arc::new(Mutex::new((Vec::new(), false)));
+    pub(crate) fn start(mut stream: impl Read + Send + 'static, cap: usize) -> Reader {
+        let kept = Arc::new(Mutex::new(Kept::default()));
         let (tx, done) = mpsc::channel();
         let shared = kept.clone();
         std::thread::spawn(move || {
@@ -291,13 +324,10 @@ impl Reader {
             let result = loop {
                 match stream.read(&mut buf) {
                     Ok(0) => break Ok(()),
-                    Ok(n) => {
-                        let mut kept = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        let room = cap.saturating_sub(kept.0.len());
-                        kept.0.extend_from_slice(&buf[..n.min(room)]);
-                        kept.1 |= n > room;
-                    }
+                    Ok(n) => Kept::add(&shared, &buf[..n], cap),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    // A terminal's end on Linux; no pipe gives it.
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break Ok(()),
                     Err(e) => break Err(e),
                 }
             };
@@ -308,7 +338,7 @@ impl Reader {
 
     /// What was read; `true` when it was cut short (the limit, or a stream
     /// still open [`DRAIN`] after the run ended).
-    fn finish(reader: Option<Reader>) -> io::Result<(Vec<u8>, bool)> {
+    pub(crate) fn finish(reader: Option<Reader>) -> io::Result<(Vec<u8>, bool)> {
         let Some(reader) = reader else {
             return Ok((Vec::new(), false));
         };
@@ -319,7 +349,6 @@ impl Reader {
             }
             Err(_) => true,
         };
-        let mut kept = reader.kept.lock().unwrap_or_else(|e| e.into_inner());
-        Ok((std::mem::take(&mut kept.0), kept.1 || open))
+        Ok(Kept::take(&reader.kept, open))
     }
 }

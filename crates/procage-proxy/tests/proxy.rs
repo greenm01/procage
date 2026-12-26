@@ -302,10 +302,11 @@ fn plain_http_is_forwarded_only_for_the_host_it_names() {
     let request =
         format!("GET http://allowed.test:{port}/x HTTP/1.1\r\nHost: allowed.test:{port}\r\n\r\n");
     s.write_all(request.as_bytes()).unwrap();
-    // The echo host returns the request unchanged, in absolute form.
-    let mut got = vec![0u8; request.len()];
+    // The echo host returns what it got: origin form, one answer.
+    let want = format!("GET /x HTTP/1.1\r\nHost: allowed.test:{port}\r\nConnection: close\r\n\r\n");
+    let mut got = vec![0u8; want.len()];
     s.read_exact(&mut got).unwrap();
-    assert_eq!(got, request.as_bytes());
+    assert_eq!(String::from_utf8_lossy(&got), want);
     let mut s = served.http();
     write!(
         s,
@@ -313,6 +314,61 @@ fn plain_http_is_forwarded_only_for_the_host_it_names() {
     )
     .unwrap();
     assert_eq!(head(&mut s), "HTTP/1.1 400 Bad Request");
+}
+
+/// The answer to a refused request arrives although the client is still
+/// sending its body.
+#[test]
+fn a_refusal_reaches_a_client_that_is_sending() {
+    let served = serve(&allowed(&Script::default()));
+    for _ in 0..20 {
+        let mut s = served.http();
+        write!(
+            s,
+            "POST http://evil.test/ HTTP/1.1\r\nHost: evil.test\r\nContent-Length: 300000\r\n\r\n"
+        )
+        .unwrap();
+        let _ = s.write_all(&vec![b'x'; 300_000]);
+        assert_eq!(head(&mut s), "HTTP/1.1 403 Forbidden");
+    }
+}
+
+/// A slot is given back after a panic of the caller's `on_refusal`, and a
+/// client that sends its request byte by byte loses its slot in time.
+#[test]
+fn a_slot_is_never_kept_by_a_panic_or_a_trickle() {
+    let mut limits = Limits::default();
+    limits.connections = 1;
+    limits.timeout = Duration::from_millis(300);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let run = Proxy::new(Allowlist::new(["allowed.test"]).unwrap())
+        .with_limits(limits)
+        .serve(vec![(Protocol::Http, listener)], |refusal| {
+            assert_ne!(refusal.host, "panic.test", "on purpose");
+        })
+        .unwrap();
+    let free = |what: &str| {
+        let start = std::time::Instant::now();
+        while run.connections() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut s = TcpStream::connect(addr).unwrap();
+    assert_eq!(
+        http_connect(&mut s, "panic.test:443"),
+        "HTTP/1.1 403 Forbidden"
+    );
+    drop(s);
+    free("after a panic");
+    let mut s = TcpStream::connect(addr).unwrap();
+    let start = std::time::Instant::now();
+    while s.write_all(b"C").is_ok() && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2), "a trickle");
+    free("after a trickle");
 }
 
 #[test]
@@ -898,7 +954,7 @@ fn may_reach_says_what_is_refused_unasked() {
     assert!(asks.may_reach(&name("a.localhost"), None).is_err());
 }
 
-/// The cost of a decision (SC-002, SC-003): run with
+/// The cost of a decision: run with
 /// `cargo test --release -p procage-proxy --test proxy -- --ignored --nocapture measure`.
 #[test]
 #[ignore = "a measurement"]

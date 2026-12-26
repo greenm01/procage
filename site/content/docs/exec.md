@@ -56,7 +56,7 @@ The confinement is the one `Cage::spawn` gives, except that the session and proc
 - **No `tmpdir` grant.** Nothing would remove the directory, so a policy that declares it is refused (`GrantError::TmpdirWithExec`).
 - **No memory limit for the run.** Nobody would end the run and remove its cgroup, so `limits.run_memory_bytes` is the gap `limit-run-memory`. `limits.data_bytes` holds.
 - **`Exec::Never` on Linux is a gap.** No parent remains to count the command's exec, so the cage refuses with `exec-never` unless you accept it by name (`LowerOptions::allow(Construct::ExecNever)`); then Landlock alone applies, as for `Exec::Program`. On macOS the command runs and executes nothing else.
-- **Checks first.** Grant bindings, the `tmpdir` grant, threads, the environment and a missing program are checked before the process changes. A failure after that (`SpawnError::Apply`, or `SpawnError::Io` from `execvp`) leaves the process partly confined: exit.
+- **Checks first.** Grant bindings, the `tmpdir` grant, threads, the environment and a missing program are checked before the process changes. A failure after that (`SpawnError::Apply`, or `SpawnError::Program` from `execvp`) leaves the process partly confined: exit.
 
 Descriptors named with `SpawnArgs::fd` stay open across the exec, at the same numbers; every other descriptor numbered 3 or higher is closed.
 

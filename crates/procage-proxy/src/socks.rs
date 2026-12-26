@@ -4,7 +4,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
 
-use crate::{Host, Protocol, Reason, Refusal, Shared, shown};
+use crate::{Client, Host, Protocol, Reason, Refusal, Shared, shown};
 use procage_policy::net::canonical;
 
 const SUCCEEDED: u8 = 0;
@@ -16,7 +16,7 @@ const ADDRESS_NOT_SUPPORTED: u8 = 8;
 
 /// The greeting, the request, the decision and the connect; the upstream
 /// connection on success (nothing to send first).
-pub(crate) fn handshake(shared: &Shared, client: &mut TcpStream) -> Option<(TcpStream, Vec<u8>)> {
+pub(crate) fn handshake(shared: &Shared, client: &mut Client) -> Option<(TcpStream, Vec<u8>)> {
     let [version, methods] = read::<2>(client)?;
     let mut offered = vec![0u8; usize::from(methods)];
     client.read_exact(&mut offered).ok()?;
@@ -37,7 +37,7 @@ pub(crate) fn handshake(shared: &Shared, client: &mut TcpStream) -> Option<(TcpS
         }
         Target::Ended => return None,
     };
-    let refuse = |client: &mut TcpStream, raw: &[u8], code: u8, reason: Reason| {
+    let refuse = |client: &mut Client, raw: &[u8], code: u8, reason: Reason| {
         reply(client, code);
         shared.refuse(Refusal {
             host: shown(raw),
@@ -91,7 +91,7 @@ pub(crate) enum Target {
 }
 
 /// The SOCKS5 address of `kind` that follows on `client`, and its port.
-pub(crate) fn target(client: &mut TcpStream, kind: u8) -> Target {
+pub(crate) fn target(client: &mut Client, kind: u8) -> Target {
     let host = match kind {
         1 => read::<4>(client).map(|a| (a.to_vec(), Ok(Host::Ip(IpAddr::V4(Ipv4Addr::from(a)))))),
         3 => read::<1>(client).and_then(|[len]| {
@@ -112,13 +112,13 @@ pub(crate) fn target(client: &mut TcpStream, kind: u8) -> Target {
     }
 }
 
-pub(crate) fn read<const N: usize>(client: &mut TcpStream) -> Option<[u8; N]> {
+pub(crate) fn read<const N: usize>(client: &mut Client) -> Option<[u8; N]> {
     let mut buf = [0u8; N];
     client.read_exact(&mut buf).ok()?;
     Some(buf)
 }
 
 /// A reply with an unspecified bound address.
-fn reply(client: &mut TcpStream, code: u8) {
+fn reply(client: &mut Client, code: u8) {
     let _ = client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
 }

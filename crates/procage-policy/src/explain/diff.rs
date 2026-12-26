@@ -391,6 +391,18 @@ pub fn diff(
         if a.waive != b.waive {
             out.settings.push((target, "waivers"));
         }
+        // Decided outside the plan: the proxy's allowlist, the working
+        // directory a run starts in, and what the policy accepts.
+        let network = (target, "network");
+        if a.net != b.net && !out.settings.contains(&network) {
+            out.settings.push(network);
+        }
+        if a.workdir != b.workdir {
+            out.settings.push((target, "workdir"));
+        }
+        if a.accept != b.accept {
+            out.settings.push((target, "accept"));
+        }
         // Set difference: the profile and the plan keep one copy of each.
         let mut seen: BTreeMap<Key, (Option<Decider>, Option<Decider>)> = BTreeMap::new();
         for (k, by) in ka {

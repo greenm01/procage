@@ -14,8 +14,12 @@ use procage::policy::{
     self as pp, Allowlist, CapabilityGap, Construct, GapKind, HardDenyClass, LowerError,
     LowerOptions, Network, Relax, Relaxation, Target, Tier, Tty,
 };
-use procage::{CageOptions, DeniedBy, Violation, ViolationKind};
+use procage::{CageOptions, Child, DeniedBy, Violation, ViolationKind};
 use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 /// How the options that accept a gap are spelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,40 +30,303 @@ pub enum Spelling {
     JavaScript,
 }
 
-/// The cage options that would accept `gap`: the spawn snapshot, a named
-/// relaxation, or, for every approximation, the construct by name.
-/// Nothing is accepted unless the caller passes it.
+/// The cage options that would accept `gap`: for an approximation the
+/// spawn snapshot or the construct by name, for what the target cannot
+/// express the relaxations that answer it. Nothing is accepted unless the
+/// caller passes it.
 pub fn gap_accepts(gap: &CapabilityGap, spelling: Spelling) -> Vec<String> {
     let construct = gap.construct;
-    let py = spelling == Spelling::Python;
+    let (snapshot, allow, relax) = match spelling {
+        Spelling::Python => ("accept_spawn_snapshot=True", "allow=", "relax="),
+        Spelling::JavaScript => ("acceptSpawnSnapshot: true", "allow: ", "relax: "),
+    };
     let mut out = Vec::new();
-    if Construct::SPAWN_SNAPSHOT.contains(&construct) {
-        out.push(if py {
-            "accept_spawn_snapshot=True".to_string()
-        } else {
-            "acceptSpawnSnapshot: true".to_string()
-        });
-    }
-    let named = Relaxation::all().filter(|r| *r != Relaxation::Waive(HardDenyClass::Secrets));
-    for relaxation in named {
-        if relaxation.answers(construct) {
-            let name = relaxation.name();
-            out.push(if py {
-                format!("relax=[\"{name}\"]")
-            } else {
-                format!("relax: [\"{name}\"]")
-            });
+    match gap.kind {
+        GapKind::Approximation => {
+            if Construct::SPAWN_SNAPSHOT.contains(&construct) {
+                out.push(snapshot.to_string());
+            }
+            out.push(format!("{allow}[\"{}\"]", construct.as_str()));
         }
-    }
-    // Every approximation can be accepted by name (`LowerOptions::allow`).
-    if gap.kind == GapKind::Approximation {
-        out.push(if py {
-            format!("allow=[\"{}\"]", construct.as_str())
-        } else {
-            format!("allow: [\"{}\"]", construct.as_str())
-        });
+        GapKind::Unsupported => out.extend(
+            Relaxation::all()
+                .filter(|r| *r != Relaxation::Waive(HardDenyClass::Secrets))
+                .filter(|r| r.answers(construct))
+                .map(|r| format!("{relax}[\"{}\"]", r.name())),
+        ),
+        _ => {}
     }
     out
+}
+
+/// What procage's hints name as Rust calls, and the same in Python and in
+/// JavaScript (nothing, where the bindings have none).
+const TERMS: [(&str, &str, &str); 12] = [
+    (
+        "raise the limit with CageOptions::with_walk_limit",
+        "raise the limit with Cage(..., walk_limit=N)",
+        "raise the limit with new Cage(policy, { walkLimit: N })",
+    ),
+    (
+        "CageOptions::with_link_exemption; or choose LinkAudit::Report or LinkAudit::Off (lifts \
+         a protection)",
+        "Cage(..., link_exempt=[path])",
+        "new Cage(policy, { linkExempt: [path] })",
+    ),
+    (
+        "set another on the command with current_dir",
+        "pass another as cwd",
+        "pass another as cwd",
+    ),
+    (
+        "set PATH on the command",
+        "pass PATH in env",
+        "pass PATH in env",
+    ),
+    ("Cage::explain", "Cage.explain", "cage.explain"),
+    (
+        "accept the gaps with Cage::fit",
+        "accept what `gaps` names",
+        "accept what `gaps` names",
+    ),
+    (
+        "accept named relaxations with Cage::fit, or approximations with \
+         LowerOptions::allow_degrade",
+        "accept what `gaps` names",
+        "accept what `gaps` names",
+    ),
+    ("use Cage::spawn, or bind", "bind", "bind"),
+    (
+        "Network::Loopback",
+        "a loopback network",
+        "a loopback network",
+    ),
+    (
+        "use Exec::Granted",
+        "set \"exec\" to \"granted\" in the policy",
+        "set \"exec\" to \"granted\" in the policy",
+    ),
+    (
+        ", or choose tier T2 with linux::CageOptionsExt::with_tier",
+        "",
+        "",
+    ),
+    (
+        "; or raise the limit with macos::CageOptionsExt::with_compile_limit (libsandbox may \
+         abort a very large compile)",
+        "",
+        "",
+    ),
+];
+
+/// procage's hint in the binding's terms. The acceptance of approximations
+/// is a Rust expression in procage's text; the exception lists the options.
+pub fn hint(text: &str, spelling: Spelling) -> String {
+    let mut out = TERMS
+        .iter()
+        .fold(text.to_string(), |t, &(rust, python, javascript)| {
+            t.replace(
+                rust,
+                match spelling {
+                    Spelling::Python => python,
+                    Spelling::JavaScript => javascript,
+                },
+            )
+        });
+    for start in [
+        "accept them by name: Cage::with_options(",
+        "accept the spawn snapshot: Cage::with_options(",
+    ] {
+        if let Some(at) = out.find(start)
+            && let Some(end) = out[at..].find(" (lifts a protection)")
+        {
+            out.replace_range(at..at + end, "accept what `gaps` names");
+        }
+    }
+    out
+}
+
+/// A timeout given as a number of `unit`s: `None` for none, or for one too
+/// long to count; an error for one that is not a number.
+pub fn timeout(value: Option<f64>, unit: Duration) -> Result<Option<Duration>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_nan() {
+        return Err("the timeout is not a number".into());
+    }
+    Ok(Duration::try_from_secs_f64(value.max(0.0) * unit.as_secs_f64()).ok())
+}
+
+/// The policy `name` names: `minimal`, or one of the presets for the
+/// workspace `root` gives.
+pub fn preset(
+    name: &str,
+    root: impl FnOnce() -> Result<pp::AbsPath, String>,
+) -> Result<pp::Policy, String> {
+    use pp::presets;
+    Ok(match name {
+        "minimal" => presets::minimal(),
+        "agent_readonly" => presets::agent_readonly(&root()?),
+        "agent_workspace" => presets::agent_workspace(&root()?),
+        "build" => presets::build(&root()?),
+        _ => {
+            return Err(format!(
+                "no preset {name:?} (minimal, agent_readonly, agent_workspace, build)"
+            ));
+        }
+    })
+}
+
+/// A run's handle, shared by the threads that wait for it, read from it and
+/// end it; `None` once closed.
+pub type Shared = Mutex<Option<Child>>;
+
+/// The run was closed.
+#[derive(Debug)]
+pub struct Closed;
+
+/// `f` on the run's handle.
+pub fn with<T>(child: &Shared, f: impl FnOnce(&mut Child) -> T) -> Result<T, Closed> {
+    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_mut().map(f).ok_or(Closed)
+}
+
+/// Waits for the exit, at most `limit`. It polls (soon at first, so a short
+/// command costs little; then every 5 ms) and holds the handle for each poll
+/// only, so another thread can end the run meanwhile.
+pub fn wait_for(
+    child: &Shared,
+    limit: Option<Duration>,
+) -> Result<io::Result<Option<ExitStatus>>, Closed> {
+    let start = Instant::now();
+    let mut pause = Duration::from_micros(200);
+    loop {
+        match with(child, |c| c.try_wait())? {
+            Ok(None) => {}
+            exited => return Ok(exited),
+        }
+        let left = limit.map(|l| l.saturating_sub(start.elapsed()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Ok(Ok(None));
+        }
+        std::thread::sleep(left.map_or(pause, |l| l.min(pause)));
+        pause = (pause * 2).min(Duration::from_millis(5));
+    }
+}
+
+/// The most bytes of each stream a collected run keeps, unless its cage says
+/// otherwise.
+pub const OUTPUT_LIMIT: usize = 64 << 20;
+
+/// How long the readers may take once the run ended.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// One stream being read on a thread of its own: up to the limit is kept, the
+/// rest read and dropped, so the child never blocks on a full pipe.
+#[derive(Debug)]
+struct Reader {
+    kept: Arc<Mutex<(Vec<u8>, bool)>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Reader {
+    fn start(mut stream: impl Read + Send + 'static, limit: usize) -> Reader {
+        let kept = Arc::new(Mutex::new((Vec::new(), false)));
+        let (ended, done) = mpsc::channel();
+        let shared = kept.clone();
+        std::thread::spawn(move || {
+            let _ended = ended;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut kept = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let room = limit.saturating_sub(kept.0.len());
+                        kept.0.extend_from_slice(&buf[..n.min(room)]);
+                        kept.1 |= n > room;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Reader { kept, done }
+    }
+
+    fn finish(self) -> (Vec<u8>, bool) {
+        let open = matches!(
+            self.done.recv_timeout(DRAIN),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut kept.0), kept.1 || open)
+    }
+}
+
+/// A run's output being collected. It outlives a wait that timed out, so
+/// nothing read until then is lost.
+#[derive(Debug)]
+pub struct Collecting {
+    out: Option<Reader>,
+    err: Option<Reader>,
+}
+
+/// What a run wrote; `None` for a stream that was not a pipe.
+#[derive(Debug)]
+pub struct Collected {
+    /// Standard output.
+    pub stdout: Option<Vec<u8>>,
+    /// Standard error.
+    pub stderr: Option<Vec<u8>>,
+    /// A stream passed the limit, or was still open two seconds after the
+    /// run ended.
+    pub truncated: bool,
+}
+
+impl Collecting {
+    /// Takes the run's pipes: writes `input`, then closes standard input, and
+    /// reads the others, keeping at most `limit` bytes of each.
+    pub fn start(child: &mut Child, input: Option<Vec<u8>>, limit: usize) -> Collecting {
+        if let (Some(mut stdin), Some(input)) = (child.take_stdin(), input) {
+            // It ends with the run at the latest, which closes the other end.
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        }
+        Collecting {
+            out: child.take_stdout().map(|s| Reader::start(s, limit)),
+            err: child.take_stderr().map(|s| Reader::start(s, limit)),
+        }
+    }
+
+    /// What was read. Call it once the run ended: until then a process of it
+    /// may hold a pipe open.
+    pub fn finish(self) -> Collected {
+        let (stdout, cut_out) = self.out.map(Reader::finish).unzip();
+        let (stderr, cut_err) = self.err.map(Reader::finish).unzip();
+        Collected {
+            stdout,
+            stderr,
+            truncated: cut_out == Some(true) || cut_err == Some(true),
+        }
+    }
+}
+
+/// Waits for the child's exit, at most `limit`, then ends what is left of the
+/// run, as `Child::output` does: a process the child left behind may hold a
+/// pipe open. `None` when the limit came first; the run goes on.
+pub fn finished(
+    child: &Shared,
+    limit: Option<Duration>,
+) -> Result<io::Result<Option<ExitStatus>>, Closed> {
+    let status = wait_for(child, limit)?;
+    if let Ok(Some(_)) = status {
+        // The run's receipt is made here, and says when ending it failed.
+        with(child, |c| drop(c.receipt()))?;
+    }
+    Ok(status)
 }
 
 /// The gaps as data: `construct`, `target`, `kind`, `subject` and
@@ -92,7 +359,16 @@ pub fn relax(names: &[String]) -> Result<Relax, String> {
             Some(r) => r,
             None => match name.strip_prefix("waive:") {
                 Some(class) => return Err(format!("no hard-deny class {class}")),
-                None => return Err(format!("no relaxation {name}")),
+                None => {
+                    let names: Vec<_> = Relaxation::all()
+                        .filter(|r| !matches!(r, Relaxation::Waive(_)))
+                        .map(|r| r.name())
+                        .collect();
+                    return Err(format!(
+                        "no relaxation {name:?} ({}, waive:<class>)",
+                        names.join(", ")
+                    ));
+                }
             },
         };
         out = out.accept(relaxation);
@@ -131,6 +407,21 @@ pub fn with_cgroup(options: CageOptions, dir: Option<&std::path::Path>) -> CageO
         return options.with_cgroup(dir);
     }
     let _ = dir;
+    options
+}
+
+/// `options` with a walk limit and link exemptions, where given.
+pub fn with_walks(
+    mut options: CageOptions,
+    walk_limit: Option<usize>,
+    link_exempt: &[std::path::PathBuf],
+) -> CageOptions {
+    if let Some(limit) = walk_limit {
+        options = options.with_walk_limit(limit);
+    }
+    for path in link_exempt {
+        options = options.with_link_exemption(path);
+    }
     options
 }
 
@@ -363,6 +654,9 @@ fn path_set(p: &PathSet) -> Value {
         PathSet::Grant(name) => json!({ "kind": "grant", "name": name.as_str() }),
         PathSet::Class(class) => json!({ "kind": "class", "class": class.to_string() }),
         PathSet::Glob(g) => json!({ "kind": "glob", "glob": g.to_string() }),
+        PathSet::All(sets) => {
+            json!({ "kind": "all", "sets": sets.iter().map(path_set).collect::<Vec<_>>() })
+        }
         PathSet::Other(text) => json!({ "kind": "other", "text": text }),
         _ => json!({ "kind": "other", "text": format!("{p:?}") }),
     }
@@ -520,13 +814,12 @@ pub enum Next {
 /// while the child runs. After that, what the receiver still holds is
 /// drained and the stream ends.
 pub fn next_violation(
-    rx: &std::sync::mpsc::Receiver<Violation>,
+    rx: &mpsc::Receiver<Violation>,
     completed: &mut bool,
-    limit: std::time::Duration,
+    limit: Duration,
     mut step: impl FnMut() -> Option<bool>,
 ) -> Next {
-    use std::sync::mpsc::RecvTimeoutError;
-    use std::time::{Duration, Instant};
+    use mpsc::RecvTimeoutError;
     let deadline = Instant::now() + limit;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());

@@ -9,7 +9,9 @@
 //! proxy connects only to addresses it checked, racing them when there are
 //! several: an address that is not public (loopback, private, link-local,
 //! cloud metadata, …) needs an allowlisted range. After the reply it relays
-//! bytes unchanged; it never terminates TLS and sees no content.
+//! bytes unchanged; it never terminates TLS and sees no content. A plain HTTP
+//! request goes on in origin form and asks the server to close after it, so
+//! each request is decided on its own.
 //!
 //! ```no_run
 //! use std::net::TcpListener;
@@ -46,7 +48,7 @@ mod transparent;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -606,6 +608,59 @@ impl Shared {
     }
 }
 
+/// The slot of one connection, given back however its thread ends, a panic
+/// of `on_refusal` included.
+struct Slot {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.shared.lock().remove(&self.id);
+        self.shared.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A client until its request is decided. Its reads share one deadline, so
+/// one that sends a byte now and then does not hold its slot.
+struct Client {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Client {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Client {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl Client {
+    /// Ends a refused request so that the answer arrives: closing with
+    /// unread bytes (a request body) would reset the connection and may
+    /// discard the answer. Reads on for a second and a mebibyte at most.
+    fn finish(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Write);
+        self.deadline = Instant::now() + Duration::from_secs(1);
+        let _ = io::copy(&mut self.take(1 << 20), &mut io::sink());
+    }
+}
+
 /// Accepts until the run stops. It blocks in `accept`; a connection taken
 /// after the stop is closed unserved.
 fn accept(shared: &Arc<Shared>, listener: &TcpListener, protocol: Protocol) {
@@ -640,32 +695,32 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener, protocol: Protocol) {
             });
             continue;
         }
-        let shared = shared.clone();
-        let spawned = std::thread::Builder::new()
+        let slot = Slot {
+            shared: shared.clone(),
+            id: shared.next.fetch_add(1, Ordering::Relaxed),
+        };
+        // Without a thread the slot goes back with the closure.
+        let _ = std::thread::Builder::new()
             .name("procage-proxy-conn".into())
-            .spawn({
-                let shared = shared.clone();
-                move || {
-                    let id = shared.next.fetch_add(1, Ordering::Relaxed);
-                    connection(&shared, id, stream, protocol);
-                    shared.lock().remove(&id);
-                    shared.active.fetch_sub(1, Ordering::AcqRel);
-                }
-            });
-        if spawned.is_err() {
-            shared.active.fetch_sub(1, Ordering::AcqRel);
-        }
+            .spawn(move || connection(&slot.shared, slot.id, stream, protocol));
     }
 }
 
-fn connection(shared: &Shared, id: u64, mut client: TcpStream, protocol: Protocol) {
+fn connection(shared: &Shared, id: u64, client: TcpStream, protocol: Protocol) {
     if client.set_nonblocking(false).is_err() || !shared.register(id, &client) {
         return;
     }
-    let timeout = Some(shared.proxy.limits.timeout);
-    if client.set_read_timeout(timeout).is_err() || client.set_write_timeout(timeout).is_err() {
+    let timeout = shared.proxy.limits.timeout;
+    if client.set_write_timeout(Some(timeout)).is_err() {
         return;
     }
+    let mut client = Client {
+        stream: client,
+        // A timeout too long to add up is none in practice.
+        deadline: Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400)),
+    };
     let opened = match protocol {
         Protocol::Http => http::handshake(shared, &mut client),
         Protocol::Socks5 => socks::handshake(shared, &mut client),
@@ -674,6 +729,7 @@ fn connection(shared: &Shared, id: u64, mut client: TcpStream, protocol: Protoco
     let Some((mut upstream, pending)) = opened else {
         return;
     };
+    let client = client.stream;
     if !shared.register(id, &upstream)
         || client.set_read_timeout(None).is_err()
         || client.set_write_timeout(None).is_err()
@@ -718,7 +774,6 @@ pub(crate) fn shown(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     fn serve() -> Run {
         let allow = Allowlist::new(["example.invalid"]).unwrap();

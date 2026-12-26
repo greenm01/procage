@@ -13,11 +13,29 @@ All notable changes to procage are listed here. The format follows
 - **Agents' worktrees are workspaces.** A checkout in `.claude/worktrees`,
   `.codex/worktrees` or `.cursor/worktrees` can be made writable without
   waiving `trust-handoff`; the protected names inside it stay denied.
+- **The walk limit and link exemptions, outside Rust too**: `walk_limit` and
+  `link_exempt` in Python, `walkLimit` and `linkExempt` in Node.js,
+  `--walk-limit` and `--link-exempt` on the command line. The errors that
+  need them name them so.
+- Python: `run` raises `TimeoutExpired` (a `TimeoutError`) whose `result` holds
+  the output until then; `decide` may be an `async def`; `output_limit`,
+  `Completed.truncated`. Node.js: `outputLimit`, `truncated`, and a receipt
+  after a timeout.
+- `Cage::output` and `Child::output` collect what a program writes to a
+  terminal of its own (`Tty::NewPty`); before, they lost it or hung.
+- `SpawnError::Program` names the program that could not be started;
+  `SpawnError::Workdir` also covers the command's own directory.
+- A policy diff reports changed `network`, `workdir` and `accept` settings.
 - `Glob::matches` and `Glob::matches_folded`; `FromStr` for `Glob` and
   `AbsPath`; `ClassPaths::named`.
 
 ### Security
 
+- **macOS: `Network::Loopback` is an approximation (`net-loopback`), refused
+  until accepted.** Seatbelt lets a listener bind every address of the machine
+  and does not say who connects, so other machines could reach a caged server
+  at the allowed ports while the run said "enforced as written". Linux is
+  exact, as before.
 - **macOS: a protected path could be created by a rename.** Where a protected
   path, or a name such as `.cargo/config.toml`, did not exist yet, a program
   could prepare its directory elsewhere and rename it into place. An existing
@@ -42,6 +60,18 @@ All notable changes to procage are listed here. The format follows
 - **Linux: `prlimit` on the user's other processes** could end them, and
   below Landlock ABI 9 a datagram socket pair reached Unix sockets that the
   policy refused.
+- **A caged command could abort its caller** by nesting directories in its
+  private temporary directory: the clean-up overflowed the stack (Linux, and
+  most easily under Node.js), or took minutes (macOS).
+- **More login files are secrets**: those of Azure, npm, Cargo, RubyGems,
+  Terraform, Postgres, Podman and Git, and of Claude Code, Codex and opencode.
+  To cage an agent itself rather than its commands, waive `secrets` or give it
+  its credentials another way.
+- Docker Desktop's socket in the home directory counts as an engine socket
+  (Linux), and Azure's wire server address is not public to the proxy.
+- The proxy held a connection slot for good when the refusal callback
+  panicked or a client sent its request a byte at a time, and passed proxy
+  headers and requests with a bare CR or LF on.
 - The handoff audit missed files written through a grant, a rule for one
   file or a glob, git directories with a lower-case `head`, and names in
   letters some volumes fold. The link check missed hidden files that differ
@@ -49,10 +79,30 @@ All notable changes to procage are listed here. The format follows
 
 ### Changed
 
+- **The walk limit is 1,000,000 entries** (was 200,000), and the walk is
+  faster.
+- Python and Node.js: collecting a run ends it with its command, as in Rust. A
+  process left in the background no longer holds the output past `timeout`.
+- Node.js: a run nobody holds any more ends when it is collected, as
+  documented.
+- `procage run` honours `nohup`, and a missing `-C` directory is 125, not 127.
+- The policy schema refuses what the reader refuses in globs and grants.
 - Linux: moving a directory that lies between a writable tree and a masked
   home or system path fails.
 - Linux: above 256 connects waiting for a supervised run's answer, further
   ones fail with `EAGAIN`.
+
+### Fixed
+
+- `wait_timeout(Duration::MAX)` panicked, as did endless or undefined timeouts
+  in Python and Node.js.
+- Python: `communicate` lost the output read before a `TimeoutError`;
+  `str(CapabilityGapError)` printed a tuple.
+- Node.js: destroying a blocked `stdin` blocked the event loop.
+- Python and Node.js offered relaxations for gaps they do not answer.
+- macOS: `cd "$TMPDIR"` and `ls -la` there failed in the run's temporary
+  directory (`/bin/sh` looks at every directory above).
+- The proxy's 403 did not reach a client that was still sending.
 
 ## [0.16.0] - 2026-12-23
 

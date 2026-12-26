@@ -47,7 +47,7 @@ On Linux, other processes' `/proc` entries are not a class: the base grants no `
 
 `secrets`, `trust-handoff` and `persistence` are lists of paths, case-folded on macOS:
 
-- **secrets**, in every home: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.netrc`, `.git-credentials`, `.pypirc`, `.docker/config.json`, `.cargo/credentials.toml`, `.config/gcloud`, `.config/gh`; on macOS also the Keychains, browser profiles, Cookies, Mail, Messages and Safari; on Linux also browser profiles, `.local/share/keyrings` and `.password-store`.
+- **secrets**, in every home: `.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.netrc`, `.npmrc`, `.pgpass`, `.git-credentials`, `.config/git/credentials`, `.pypirc`, `.gem/credentials`, `.docker/config.json`, `.config/containers/auth.json`, `.cargo/credentials.toml`, `.terraform.d/credentials.tfrc.json`, `.config/gcloud`, `.config/gh`, and the logins of Claude Code, Codex and opencode (`.claude/.credentials.json`, `.codex/auth.json`, `.local/share/opencode/auth.json`, `mcp-auth.json`); on macOS also the Keychains, browser profiles, Cookies, Mail, Messages and Safari; on Linux also browser profiles, `.local/share/keyrings` and `.password-store`.
 - **trust-handoff**, in any directory: `.git/hooks`, `.git/config`, `.gitmodules`, `.gitconfig`, shell startup files (`.bashrc`, `.zshrc`, `.profile`, …), `.envrc`, `.npmrc`, `.cargo/config.toml`, editor and agent directories (`.vscode`, `.idea`, `.cursor`, `.claude`, `.codex`, `.mcp.json`) and the entries in the table below; in every home: `.cargo/bin`, `.local/bin`, `.ssh/config` and the home entries below. Objects, refs, the index, logs, `HEAD` and the working tree stay writable, and so do agents' worktrees (below).
 - **persistence**: `Library/LaunchAgents` and `Library/LaunchDaemons` in every home and system-wide, and login items (macOS); `.config/autostart`, systemd user units, `/etc/systemd/system`, `/etc/cron.d`, `/var/spool/cron` and `/etc/xdg/autostart` (Linux).
 
@@ -86,6 +86,7 @@ An entry is a location a common tool reads automatically on a routine action (op
 | `.windsurf`, `.devin` | Windsurf, Devin Desktop | docs.devin.ai/desktop | hook `command`, MCP `command` |
 | `.github/hooks`, `.github/copilot` | GitHub Copilot | docs.github.com (hooks reference) | hook `command` |
 | `.devcontainer`, `.devcontainer.json` | Dev Containers | containers.dev | `initializeCommand` (runs on the host) |
+| home `.claude.json` | Claude Code | code.claude.com/docs | `mcpServers.*.command`; holds the trusted folders |
 | home `.config/git` | git | git-config | the global configuration (`core.fsmonitor`, `core.hooksPath`, aliases) |
 | home `.config/fish` | fish | fishshell.com/docs | `config.fish`, `conf.d` |
 | home `.config/zed` | Zed | zed.dev/docs | as `.zed` |
@@ -131,7 +132,7 @@ The lists (version 1; the authoritative constants are in `procage_policy::preset
 | Class | Linux | macOS |
 |---|---|---|
 | `service-handoff` | `/run/dbus/system_bus_socket`, `/run/systemd/private`; in each runtime directory `bus` and `systemd/private`; directories `/run/dbus` and the runtime directory's `systemd`; abstract names starting `/tmp/dbus-` | the Mach services listed above |
-| `container-engines` | `/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock`, `/run/buildkit/buildkitd.sock`, `/var/lib/incus/unix.socket`, `/var/lib/lxd/unix.socket`, `/var/snap/lxd/common/lxd/unix.socket`; in each runtime directory `docker.sock`, `podman/podman.sock`, `containerd-rootless/api.sock`; directories `/run/podman`, `/run/containerd` and the runtime directory's `podman` | in every home `.docker/run/docker.sock`, `.colima/*/docker.sock`, `.colima/*/containerd.sock`, `.orbstack/run/docker.sock`, `.lima/*/sock/docker.sock`, `.rd/docker.sock`, `.local/share/containers/podman/machine/**/*.sock`; `/private/var/run/docker.sock` |
+| `container-engines` | `/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock`, `/run/buildkit/buildkitd.sock`, `/var/lib/incus/unix.socket`, `/var/lib/lxd/unix.socket`, `/var/snap/lxd/common/lxd/unix.socket`; in each runtime directory `docker.sock`, `podman/podman.sock`, `containerd-rootless/api.sock`; in every home `.docker/desktop/docker.sock`; directories `/run/podman`, `/run/containerd` and the runtime directory's `podman` | in every home `.docker/run/docker.sock`, `.colima/*/docker.sock`, `.colima/*/containerd.sock`, `.orbstack/run/docker.sock`, `.lima/*/sock/docker.sock`, `.rd/docker.sock`, `.local/share/containers/podman/machine/**/*.sock`; `/private/var/run/docker.sock` |
 
 The paths are the default locations documented by D-Bus, systemd and the engines. Sockets at other paths, such as an engine named only by `DOCKER_HOST` or `CONTAINER_HOST`, are not covered: hide them in your policy.
 

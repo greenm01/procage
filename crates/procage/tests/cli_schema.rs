@@ -1,5 +1,5 @@
-//! The policy JSON Schema against the library's reader, in both directions
-//! (spec 059, FR-014, SR-009): what the library writes validates; what the
+//! The policy JSON Schema against the library's reader, in both directions:
+//! what the library writes validates; what the
 //! schema refuses, the reader refuses; every field and version is covered.
 
 #[path = "../../procage-policy/tests/common/mod.rs"]

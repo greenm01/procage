@@ -318,6 +318,71 @@ class Lifetime(unittest.TestCase):
                 r.wait(timeout=0.2)
 
 
+class Collecting(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ws = workspace()
+        self.policy = procage.Policy.preset("agent_workspace", workspace=self.ws)
+        self.cage = cage(self.policy)
+
+    def test_a_timeout_keeps_the_output(self) -> None:
+        import asyncio
+
+        command = ["/bin/sh", "-c", "echo first; echo oops >&2; exec sleep 300"]
+        with self.assertRaises(TimeoutError) as caught:
+            procage.run(self.cage, command, timeout=1.5, text=True)
+        e = caught.exception
+        self.assertIsInstance(e, procage.TimeoutExpired)
+        self.assertIsInstance(e, procage.Error)
+        self.assertEqual((e.result.stdout, e.result.stderr), ("first\n", "oops\n"))
+        self.assertLess(e.result.returncode, 0)
+        self.assertIn("1.5 s", str(e))
+        with self.assertRaises(procage.TimeoutExpired) as caught:
+            asyncio.run(procage.run_async(self.cage, command, timeout=1.5))
+        self.assertEqual(caught.exception.result.stdout, b"first\n")
+
+    def test_communicate_goes_on_after_a_timeout(self) -> None:
+        with self.cage.spawn(["/bin/sh", "-c", "echo one; sleep 1; echo two"]) as r:
+            with self.assertRaises(TimeoutError):
+                r.communicate(timeout=0.3)
+            self.assertEqual(r.communicate(timeout=30)[0], b"one\ntwo\n")
+
+    def test_a_process_left_behind_does_not_hold_the_output(self) -> None:
+        start = time.monotonic()
+        done = procage.run(self.cage, "sleep 300 & echo done", shell=True)
+        self.assertEqual(done.stdout, b"done\n")
+        self.assertLess(time.monotonic() - start, 20)
+
+    def test_the_output_limit_says_what_it_cut(self) -> None:
+        c = cage(self.policy, output_limit=5)
+        done = procage.run(c, ["/bin/echo", "0123456789"])
+        self.assertEqual((done.stdout, done.truncated), (b"01234", True))
+        self.assertFalse(procage.run(self.cage, ["/bin/echo", "x"]).truncated)
+
+    def test_odd_timeouts(self) -> None:
+        for timeout in (float("inf"), 1e300):
+            self.assertEqual(procage.run(self.cage, ["/bin/echo", "x"], timeout=timeout).returncode, 0)
+        with self.cage.spawn(["/bin/sleep", "300"]) as r:
+            with self.assertRaises(ValueError):
+                r.wait(timeout=float("nan"))
+            with self.assertRaises(TimeoutError):
+                r.wait(timeout=-1)
+
+    def test_walk_options_are_taken(self) -> None:
+        store = os.path.join(self.ws, "store")
+        c = cage(self.policy, walk_limit=500_000, link_exempt=[store])
+        self.assertEqual(procage.run(c, ["/bin/echo", "x"]).returncode, 0)
+
+    def test_errors_and_hints_speak_python(self) -> None:
+        doc = {"version": 2, "base": "system", "limits": {"run_memory_bytes": 256 << 20}}
+        with self.assertRaises(procage.CapabilityGapError) as caught:
+            procage.Cage(procage.Policy.from_json(json.dumps(doc)))
+        self.assertNotIn("[{", str(caught.exception))
+        self.assertNotIn("::", caught.exception.hint or "")
+        with self.assertRaises(procage.PolicyError) as unknown:
+            procage.Policy.preset("agent")
+        self.assertIn("agent_workspace", str(unknown.exception))
+
+
 class Concurrency(unittest.TestCase):
     def setUp(self) -> None:
         self.ws = workspace()
@@ -502,7 +567,7 @@ class Records(unittest.TestCase):
         self.assertIn("declare the grant", caught.exception.hint)
 
 
-# ---- Parity with the Rust API (spec 057) ----
+# ---- Parity with the Rust API ----
 
 PYTHON3 = "/usr/bin/python3"
 
@@ -753,6 +818,37 @@ class Proxy(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 20, "denied at the timeout, not after the callable")
             targets = [v["target"] or "" for v in done.violations]
             self.assertTrue(any(why in t for t in targets), (why, targets))
+
+    def test_an_async_decider_runs_on_its_loop(self) -> None:
+        import asyncio
+
+        url = f"http://localhost:{self.upstream.port}/"
+
+        async def main(answer: bool) -> procage.Completed | None:
+            loop, seen = asyncio.get_running_loop(), []
+
+            async def decide(flow: procage.Flow) -> bool:
+                await asyncio.sleep(0)
+                seen.append(asyncio.get_running_loop() is loop)
+                return answer
+
+            c = self.proxied(decide=decide, decide_local=True)
+            if c is None:
+                return None
+            done = await procage.run_async(c, [need(PYTHON3), "-c", FETCH, url], cwd=self.ws, timeout=60)
+            self.assertEqual(seen, [True])
+            return done
+
+        for answer, code in ((True, 0), (False, 3)):
+            done = asyncio.run(main(answer))
+            if done is not None:
+                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+
+        async def alone(flow: procage.Flow) -> bool:
+            return True
+
+        with self.assertRaises(TypeError):
+            procage.Cage(self.policy, decide=alone)
 
     def test_a_cage_has_at_most_64_decisions_outstanding(self) -> None:
         # 40 hosts in each of two concurrent runs: the cage's callable is

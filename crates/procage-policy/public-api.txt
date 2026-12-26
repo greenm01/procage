@@ -236,6 +236,7 @@ impl core::marker::UnsafeUnpin for procage_policy::explain::Op
 impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::explain::Op
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::explain::Op
 #[non_exhaustive] pub enum procage_policy::explain::PathSet
+pub procage_policy::explain::PathSet::All(alloc::vec::Vec<procage_policy::explain::PathSet>)
 pub procage_policy::explain::PathSet::Ancestors(alloc::vec::Vec<u8>)
 pub procage_policy::explain::PathSet::Class(procage_policy::policy::HardDenyClass)
 pub procage_policy::explain::PathSet::Every
@@ -483,6 +484,8 @@ impl procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::as_str(&self) -> &str
 pub fn procage_policy::glob::Glob::has_wildcard(&self) -> bool
 pub fn procage_policy::glob::Glob::literal_chars(&self) -> impl core::iter::traits::iterator::Iterator<Item = char> + '_
+pub fn procage_policy::glob::Glob::matches(&self, &[u8]) -> bool
+pub fn procage_policy::glob::Glob::matches_folded(&self, &[u8]) -> bool
 pub fn procage_policy::glob::Glob::new(&str) -> core::result::Result<Self, procage_policy::glob::GlobError>
 pub fn procage_policy::glob::Glob::to_sbpl_regex(&self) -> alloc::string::String
 pub fn procage_policy::glob::Glob::to_sbpl_regex_folded(&self) -> alloc::string::String
@@ -510,6 +513,9 @@ pub fn procage_policy::glob::Glob::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 impl core::hash::Hash for procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for procage_policy::glob::Glob
+impl core::str::traits::FromStr for procage_policy::glob::Glob
+pub type procage_policy::glob::Glob::Err = procage_policy::glob::GlobError
+pub fn procage_policy::glob::Glob::from_str(&str) -> core::result::Result<Self, procage_policy::glob::GlobError>
 impl serde_core::ser::Serialize for procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for procage_policy::glob::Glob
@@ -818,6 +824,7 @@ pub procage_policy::linux::Syscall::Fcntl
 pub procage_policy::linux::Syscall::Fork
 pub procage_policy::linux::Syscall::Fsmount
 pub procage_policy::linux::Syscall::Fsopen
+pub procage_policy::linux::Syscall::Fspick
 pub procage_policy::linux::Syscall::IoUringEnter
 pub procage_policy::linux::Syscall::IoUringRegister
 pub procage_policy::linux::Syscall::IoUringSetup
@@ -827,6 +834,7 @@ pub procage_policy::linux::Syscall::Keyctl
 pub procage_policy::linux::Syscall::Kill
 pub procage_policy::linux::Syscall::Listen
 pub procage_policy::linux::Syscall::Mount
+pub procage_policy::linux::Syscall::MountSetattr
 pub procage_policy::linux::Syscall::MoveMount
 pub procage_policy::linux::Syscall::Msgctl
 pub procage_policy::linux::Syscall::Msgget
@@ -834,6 +842,7 @@ pub procage_policy::linux::Syscall::Msgrcv
 pub procage_policy::linux::Syscall::Msgsnd
 pub procage_policy::linux::Syscall::Open
 pub procage_policy::linux::Syscall::OpenTree
+pub procage_policy::linux::Syscall::OpenTreeAttr
 pub procage_policy::linux::Syscall::Openat
 pub procage_policy::linux::Syscall::Openat2
 pub procage_policy::linux::Syscall::Other(procage_policy::name::SyscallName)
@@ -841,6 +850,7 @@ pub procage_policy::linux::Syscall::PerfEventOpen
 pub procage_policy::linux::Syscall::PidfdGetfd
 pub procage_policy::linux::Syscall::PidfdSendSignal
 pub procage_policy::linux::Syscall::PivotRoot
+pub procage_policy::linux::Syscall::Prlimit64
 pub procage_policy::linux::Syscall::ProcessVmReadv
 pub procage_policy::linux::Syscall::ProcessVmWritev
 pub procage_policy::linux::Syscall::Ptrace
@@ -862,6 +872,7 @@ pub procage_policy::linux::Syscall::Shmctl
 pub procage_policy::linux::Syscall::Shmdt
 pub procage_policy::linux::Syscall::Shmget
 pub procage_policy::linux::Syscall::Socket
+pub procage_policy::linux::Syscall::Socketpair
 pub procage_policy::linux::Syscall::Tgkill
 pub procage_policy::linux::Syscall::Tkill
 pub procage_policy::linux::Syscall::Truncate
@@ -1091,7 +1102,9 @@ pub procage_policy::linux::ClassPaths::hide: bool
 pub procage_policy::linux::ClassPaths::home: alloc::vec::Vec<alloc::string::String>
 pub procage_policy::linux::ClassPaths::pin_git: bool
 pub procage_policy::linux::ClassPaths::system: alloc::vec::Vec<procage_policy::path::AbsPath>
+pub procage_policy::linux::ClassPaths::worktrees: alloc::vec::Vec<alloc::string::String>
 impl procage_policy::linux::ClassPaths
+pub fn procage_policy::linux::ClassPaths::named(&self, &[u8]) -> core::option::Option<usize>
 pub fn procage_policy::linux::ClassPaths::patterns(&self) -> alloc::vec::Vec<alloc::string::String>
 impl core::clone::Clone for procage_policy::linux::ClassPaths
 pub fn procage_policy::linux::ClassPaths::clone(&self) -> Self
@@ -1353,6 +1366,7 @@ impl core::panic::unwind_safe::UnwindSafe for procage_policy::linux::SeccompRule
 #[non_exhaustive] pub struct procage_policy::linux::SocketPaths
 pub procage_policy::linux::SocketPaths::abstract_prefixes: alloc::vec::Vec<alloc::string::String>
 pub procage_policy::linux::SocketPaths::class: procage_policy::policy::HardDenyClass
+pub procage_policy::linux::SocketPaths::home: alloc::vec::Vec<alloc::string::String>
 pub procage_policy::linux::SocketPaths::runtime: alloc::vec::Vec<alloc::string::String>
 pub procage_policy::linux::SocketPaths::runtime_dirs: alloc::vec::Vec<alloc::string::String>
 pub procage_policy::linux::SocketPaths::system: alloc::vec::Vec<procage_policy::path::AbsPath>
@@ -2057,6 +2071,7 @@ impl core::marker::UnsafeUnpin for procage_policy::lower::UnknownConstruct
 impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::lower::UnknownConstruct
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::lower::UnknownConstruct
 pub const procage_policy::lower::APPLY_CANARY: &str
+pub const procage_policy::lower::LOOPBACK_MACOS_NOTE: &str
 pub const procage_policy::lower::PROGRAM_EXTENSION_CLASS: &str
 pub const procage_policy::lower::PROXY_HTTP_PARAM: &str
 pub const procage_policy::lower::PROXY_HTTP_PORT: u16
@@ -2600,6 +2615,9 @@ pub fn procage_policy::path::AbsPath::fmt(&self, &mut core::fmt::Formatter<'_>) 
 impl core::hash::Hash for procage_policy::path::AbsPath
 pub fn procage_policy::path::AbsPath::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for procage_policy::path::AbsPath
+impl core::str::traits::FromStr for procage_policy::path::AbsPath
+pub type procage_policy::path::AbsPath::Err = procage_policy::path::PathError
+pub fn procage_policy::path::AbsPath::from_str(&str) -> core::result::Result<Self, procage_policy::path::PathError>
 impl serde_core::ser::Serialize for procage_policy::path::AbsPath
 pub fn procage_policy::path::AbsPath::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for procage_policy::path::AbsPath
@@ -3270,7 +3288,9 @@ impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::policy::Unknown
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::policy::UnknownClass
 pub const procage_policy::policy::TMPDIR_GRANT: &str
 pub mod procage_policy::presets
+pub const procage_policy::presets::AGENT_WORKTREES: &[&str]
 pub const procage_policy::presets::ENGINE_HOME: &[&str]
+pub const procage_policy::presets::ENGINE_HOME_LINUX: &[&str]
 pub const procage_policy::presets::ENGINE_RUNTIME_DIRS_LINUX: &[&str]
 pub const procage_policy::presets::ENGINE_RUNTIME_LINUX: &[&str]
 pub const procage_policy::presets::ENGINE_SOCKETS_LINUX: &[&str]
@@ -3373,6 +3393,8 @@ impl core::marker::UnsafeUnpin for procage_policy::sbpl::EscapeError
 impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::sbpl::EscapeError
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::sbpl::EscapeError
 #[non_exhaustive] pub enum procage_policy::sbpl::Filter
+pub procage_policy::sbpl::Filter::All(alloc::vec::Vec<procage_policy::sbpl::Filter>)
+pub procage_policy::sbpl::Filter::Directory
 pub procage_policy::sbpl::Filter::Extension(alloc::string::String)
 pub procage_policy::sbpl::Filter::FcntlCommand(alloc::vec::Vec<u32>)
 pub procage_policy::sbpl::Filter::FileMode(u32)
@@ -4840,6 +4862,9 @@ pub fn procage_policy::path::AbsPath::fmt(&self, &mut core::fmt::Formatter<'_>) 
 impl core::hash::Hash for procage_policy::path::AbsPath
 pub fn procage_policy::path::AbsPath::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for procage_policy::path::AbsPath
+impl core::str::traits::FromStr for procage_policy::path::AbsPath
+pub type procage_policy::path::AbsPath::Err = procage_policy::path::PathError
+pub fn procage_policy::path::AbsPath::from_str(&str) -> core::result::Result<Self, procage_policy::path::PathError>
 impl serde_core::ser::Serialize for procage_policy::path::AbsPath
 pub fn procage_policy::path::AbsPath::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for procage_policy::path::AbsPath
@@ -4986,6 +5011,8 @@ impl procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::as_str(&self) -> &str
 pub fn procage_policy::glob::Glob::has_wildcard(&self) -> bool
 pub fn procage_policy::glob::Glob::literal_chars(&self) -> impl core::iter::traits::iterator::Iterator<Item = char> + '_
+pub fn procage_policy::glob::Glob::matches(&self, &[u8]) -> bool
+pub fn procage_policy::glob::Glob::matches_folded(&self, &[u8]) -> bool
 pub fn procage_policy::glob::Glob::new(&str) -> core::result::Result<Self, procage_policy::glob::GlobError>
 pub fn procage_policy::glob::Glob::to_sbpl_regex(&self) -> alloc::string::String
 pub fn procage_policy::glob::Glob::to_sbpl_regex_folded(&self) -> alloc::string::String
@@ -5013,6 +5040,9 @@ pub fn procage_policy::glob::Glob::fmt(&self, &mut core::fmt::Formatter<'_>) -> 
 impl core::hash::Hash for procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::hash<__H: core::hash::Hasher>(&self, &mut __H)
 impl core::marker::StructuralPartialEq for procage_policy::glob::Glob
+impl core::str::traits::FromStr for procage_policy::glob::Glob
+pub type procage_policy::glob::Glob::Err = procage_policy::glob::GlobError
+pub fn procage_policy::glob::Glob::from_str(&str) -> core::result::Result<Self, procage_policy::glob::GlobError>
 impl serde_core::ser::Serialize for procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
 impl<'de> serde_core::de::Deserialize<'de> for procage_policy::glob::Glob

@@ -454,3 +454,34 @@ fn the_program_is_signalled_by_its_handle() {
         (Some(15), false)
     );
 }
+
+/// Unlimited in effect: beyond what the clock can add up.
+#[test]
+fn the_longest_timeout_waits_for_the_exit() {
+    let ws = workspace("longest");
+    let cage = Cage::with_options(&readonly(&ws), &options()).unwrap();
+    let mut sleep = Command::new("/bin/sleep");
+    let mut child = cage.spawn(sleep.arg("0.3")).unwrap();
+    let status = child.wait_timeout(Duration::MAX).unwrap().unwrap();
+    assert!(status.success());
+}
+
+/// A spawn that starts nothing says what was missing: the program, or the
+/// directory it was to start in (the kernel gives one error for both).
+#[test]
+fn a_failed_spawn_names_the_program_or_the_directory() {
+    let ws = workspace("named");
+    let cage = Cage::with_options(&readonly(&ws), &options()).unwrap();
+    let missing = ws.join("missing");
+    match cage.spawn(&mut Command::new(&missing)) {
+        Err(SpawnError::Program { program, error }) => {
+            assert_eq!(program, missing);
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("{other:?}"),
+    }
+    match cage.spawn(Command::new("/usr/bin/true").current_dir(&missing)) {
+        Err(SpawnError::Workdir { path, .. }) => assert_eq!(path, missing),
+        other => panic!("{other:?}"),
+    }
+}

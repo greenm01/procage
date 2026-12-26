@@ -3621,8 +3621,8 @@ fn r36_a_swapped_descriptor_reaches_nothing() {
     }
 }
 
-/// Blocking connects wait on the supervisor's workers, not its loop: 256
-/// connects stuck on a full backlog leave a connect to a listening port
+/// Blocking connects wait on the supervisor's workers (256 at most), not its
+/// loop: 240 connects stuck on a full backlog leave a connect to a listening port
 /// answered at once, and the run ends with them pending.
 #[test]
 fn r36_blocked_connects_do_not_stall_the_run() {
@@ -3644,7 +3644,7 @@ fn r36_blocked_connects_do_not_stall_the_run() {
         let started = Instant::now();
         let child = cage
             .spawn(&mut child_command(&format!(
-                "pending:{full_port}|{open_port}|256"
+                "pending:{full_port}|{open_port}|240"
             )))
             .unwrap();
         let got = result(&finish(child, Duration::from_secs(60)));
@@ -4323,5 +4323,56 @@ fn r34_a_socket_pair_reaches_no_daemon() {
                 "{tier} {net:?}: delivered"
             );
         }
+    }
+}
+
+// ---- R-43 Leftovers that harm the caller ----
+
+/// Whatever a run leaves in its private temporary directory is removed when
+/// it ends: nested, and closed by its mode.
+#[test]
+fn r43_what_a_run_leaves_behind_is_removed() {
+    let mut p = policy();
+    p.process.fork = true;
+    p.grants.push(Grant {
+        name: GrantName::new("tmpdir").unwrap(),
+        access: Access::Write,
+    });
+    p.accept.insert(Construct::GrantTmpdir);
+    let script = "cd -P \"$TMPDIR\" && i=0; while [ $i -lt 300 ]; do mkdir d && cd -P d || exit 9; \
+                  i=$((i+1)); done; mkdir shut && : > shut/f && chmod 0 shut";
+    for tier in tiers() {
+        let mut child = cage(&p, tier)
+            .spawn(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .current_dir("/"),
+            )
+            .unwrap();
+        let dir = child.tmpdir().unwrap().to_path_buf();
+        assert!(child.wait().unwrap().success());
+        drop(child);
+        assert!(!dir.exists(), "{tier}");
+    }
+}
+
+// ---- R-44 A listener beyond loopback ----
+
+/// With loopback access no listener is bound to every address.
+#[test]
+fn r44_a_listener_stays_on_loopback() {
+    if !net_supervisor("r44_a_listener_stays_on_loopback") {
+        return;
+    }
+    let mut p = policy();
+    p.net = Network::Loopback(Ports::Any);
+    let port = free_port();
+    for tier in tiers() {
+        let got = in_child(
+            &format!("net:bind-any|{port};net:bind6-any|{port}"),
+            &p,
+            tier,
+        );
+        assert_eq!(got, format!("{EPERM} {EPERM}"), "{tier}");
     }
 }

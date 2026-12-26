@@ -137,8 +137,8 @@
     },
     "glob": {
       "type": "string",
-      "pattern": "^/",
-      "description": "A path glob: `*` within a component, `**` across components, `?`, `{a,b}`; the reader checks the syntax."
+      "pattern": "^/([^\\\\\\[\\]{}\\x00-\\x1f\\x7f]|\\\\[^\\x00-\\x1f\\x7f])*$",
+      "description": "A path glob: `*` within a component, `**` as a whole component for any number of them, `?` for one byte, `\\` before a character that stands for itself. No `[…]` and no `{a,b}`."
     },
     "access": {
       "enum": [
@@ -488,7 +488,12 @@
           "$ref": "#/$defs/grant_name"
         },
         "access": {
-          "$ref": "#/$defs/access"
+          "enum": [
+            "read",
+            "write",
+            "exec"
+          ],
+          "description": "What the path bound at the spawn may be used for."
         }
       },
       "required": [

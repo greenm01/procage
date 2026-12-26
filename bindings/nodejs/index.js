@@ -102,9 +102,10 @@ function call(fn) {
   }
 }
 
-async function wait(promise) {
+/** What `start` promises; the addon may also throw before it promises. */
+async function wait(start) {
   try {
-    return await promise;
+    return await start();
   } catch (e) {
     throw typed(e);
   }
@@ -229,7 +230,7 @@ export class Policy {
   }
 }
 
-const CAGE_OPTIONS = ["violations", "relax", "acceptSpawnSnapshot", "allow", "policyInReceipt", "cgroup", "profileCache", "decide", "decideTimeoutMs", "decideLocal"];
+const CAGE_OPTIONS = ["violations", "relax", "acceptSpawnSnapshot", "allow", "policyInReceipt", "cgroup", "profileCache", "decide", "decideTimeoutMs", "decideLocal", "walkLimit", "linkExempt", "outputLimit"];
 const SPAWN_OPTIONS = ["shell", "cwd", "env", "grants", "stdin"];
 const RUN_OPTIONS = [
   ...SPAWN_OPTIONS.filter((k) => k !== "stdin"),
@@ -279,6 +280,12 @@ export class Cage {
    * `decideTimeoutMs` (30 000) allows; anything else denies. `decideLocal`
    * offers it loopback and private addresses and `localhost` too, which are
    * otherwise refused unasked.
+   *
+   * `walkLimit` is how many entries of the writable trees a run may visit to
+   * find the files it must protect (1 000 000). `linkExempt` lists trees whose
+   * protected files may have another name (a hard link), such as a clone's
+   * `.git/objects`. `outputLimit` is how many bytes of each stream `output()`
+   * and `run` keep (64 MiB); `truncated` says when there was more.
    */
   constructor(policy, options = {}) {
     known(options, CAGE_OPTIONS, "cage");
@@ -293,16 +300,24 @@ export class Cage {
       decide,
       decideTimeoutMs = 30_000,
       decideLocal = false,
+      walkLimit,
+      linkExempt = [],
+      outputLimit,
     } = options;
     if (decide != null && typeof decide !== "function") throw new TypeError("decide is a function");
     if (!(Number.isFinite(decideTimeoutMs) && decideTimeoutMs > 0)) {
       throw new RangeError("decideTimeoutMs is a positive number of milliseconds");
     }
+    for (const [name, value] of Object.entries({ walkLimit, outputLimit })) {
+      if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) {
+        throw new RangeError(`${name} is a whole number, not negative`);
+      }
+    }
     this.#native = call(
       () =>
         new native.Cage(
           policy.handle,
-          { violations, relax, acceptSpawnSnapshot, allow, policyInReceipt, cgroup: cgroup == null ? undefined : pathOf(cgroup), profileCache: profileCache == null ? undefined : pathOf(profileCache), decideTimeoutMs, decideLocal },
+          { violations, relax, acceptSpawnSnapshot, allow, policyInReceipt, cgroup: cgroup == null ? undefined : pathOf(cgroup), profileCache: profileCache == null ? undefined : pathOf(profileCache), decideTimeoutMs, decideLocal, walkLimit, linkExempt: Array.from(linkExempt, pathOf), outputLimit },
           decide == null ? undefined : asking(decide),
         ),
     );
@@ -333,7 +348,7 @@ export class Cage {
   async spawn(command, options = {}) {
     known(options, SPAWN_OPTIONS, "spawn");
     const { shell = false, cwd, env, grants, stdin = false } = options;
-    const handle = await wait(
+    const handle = await wait(() =>
       this.#native.spawn(argv(command, shell), {
         cwd: cwd == null ? undefined : pathOf(cwd),
         env: strings(env, String),
@@ -356,9 +371,11 @@ function argv(command, shell) {
 
 // ---- Runs ----
 
+// Weakly held: a run nobody can reach any more ends when it is collected.
 const live = new Set();
+const collected = new FinalizationRegistry((ref) => live.delete(ref));
 process.on("exit", () => {
-  for (const r of live) r.close();
+  for (const ref of live) ref.deref()?.close();
 });
 
 /** A run's piped output as a `Readable`: read only as fast as it is consumed. */
@@ -366,7 +383,7 @@ function readable(handle, which) {
   return new Readable({
     highWaterMark: 64 * 1024,
     read(size) {
-      wait(handle.read(which, size)).then(
+      wait(() => handle.read(which, size)).then(
         (chunk) => this.push(chunk),
         (e) => this.destroy(e),
       );
@@ -378,7 +395,7 @@ function readable(handle, which) {
 function writable(handle) {
   return new Writable({
     write(chunk, _encoding, done) {
-      wait(handle.write(chunk)).then(() => done(), done);
+      wait(() => handle.write(chunk)).then(() => done(), done);
     },
     final(done) {
       handle.endStdin();
@@ -396,13 +413,13 @@ function terminal(handle) {
   const pty = new Duplex({
     highWaterMark: 64 * 1024,
     read(size) {
-      wait(handle.read(size)).then(
+      wait(() => handle.read(size)).then(
         (chunk) => this.push(chunk),
         (e) => this.destroy(e),
       );
     },
     write(chunk, _encoding, done) {
-      wait(handle.write(chunk)).then(() => done(), done);
+      wait(() => handle.write(chunk)).then(() => done(), done);
     },
     destroy(error, done) {
       handle.close();
@@ -420,9 +437,11 @@ export class Run {
   #native;
   #streams = new Map();
   #pty;
+  #ref = new WeakRef(this);
   constructor(handle) {
     this.#native = handle;
-    live.add(this);
+    live.add(this.#ref);
+    collected.register(this, this.#ref);
   }
   /** The child's process id. */
   get pid() {
@@ -470,7 +489,7 @@ export class Run {
     return (async function* stream() {
       try {
         for (;;) {
-          const step = await abortable(wait(handle.nextViolation(250)), signal);
+          const step = await abortable(wait(() => handle.nextViolation(250)), signal);
           if (step.violation) yield step.violation;
           else if (step.ended) return;
         }
@@ -481,13 +500,14 @@ export class Run {
   }
   /** Resolves when the child exits: `{ exitCode, signal }` (each `null` when absent). */
   async wait() {
-    const exit = await wait(this.#native.wait());
+    const exit = await wait(() => this.#native.wait());
     return { exitCode: exit.exitCode ?? null, signal: exit.signal ?? null };
   }
   /**
-   * Writes `input`, reads standard output and error to the end and waits:
-   * `{ exitCode, signal, stdout, stderr, timedOut }` with Buffers. A stream
-   * already taken as a stream rejects with `ProcageError`.
+   * Writes `input`, reads standard output and error and waits for the exit:
+   * `{ exitCode, signal, stdout, stderr, timedOut, truncated }` with Buffers.
+   * The run ends with the command: a process it left behind is killed. A
+   * stream already taken as a stream rejects with `ProcageError`.
    */
   output(options = {}) {
     known(options, ["input", "timeout"], "output");
@@ -503,7 +523,7 @@ export class Run {
       return Promise.reject(new ProcageError("stdin was taken as a stream; write the input to it"));
     }
     const data = input == null ? undefined : Buffer.from(input);
-    return wait(this.#native.output(data, timeout)).then((out) => ({
+    return wait(() => this.#native.output(data, timeout)).then((out) => ({
       ...out,
       exitCode: out.exitCode ?? null,
       signal: out.signal ?? null,
@@ -520,7 +540,7 @@ export class Run {
    * `deniedBy` (the rule kind's code), `repeats` and `message`.
    */
   violations() {
-    return wait(this.#native.violations());
+    return wait(() => this.#native.violations());
   }
   /** How the run was caged, once the child has exited (this ends it). */
   receipt() {
@@ -529,7 +549,7 @@ export class Run {
   }
   /** Ends the run and releases the handle. */
   close() {
-    live.delete(this);
+    live.delete(this.#ref);
     this.#native.close();
   }
   [Symbol.dispose]() {
@@ -556,7 +576,7 @@ export class Suggestion {
   }
   /** A new policy with exactly this change; `policy` and running children are unchanged. */
   apply(policy) {
-    return new Policy(this.#native.apply(policy.handle));
+    return new Policy(call(() => this.#native.apply(policy.handle)));
   }
   toString() {
     return this.#native.sentence();
@@ -589,7 +609,7 @@ export function suggest(policy, violation) {
  * exit. With a policy, `decide`, `decideTimeoutMs` and `decideLocal` go to
  * its cage.
  * Resolves to `{ command, exitCode, signal, stdout, stderr, violations,
- * receipt }`.
+ * receipt, truncated }`.
  */
 export async function run(policyOrCage, command, options = {}) {
   known(options, RUN_OPTIONS, "run");
@@ -605,13 +625,10 @@ export async function run(policyOrCage, command, options = {}) {
     );
   }
   const r = await cage.spawn(command, { ...spawn, stdin: input != null });
-  const onAbort = () => r.kill();
   try {
-    // It may have aborted during the spawn, before there was a run to end.
+    // Aborted, also during the spawn: closing the run below ends it.
     signal?.throwIfAborted();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const out = await r.output({ input, timeout });
-    signal?.throwIfAborted();
+    const out = await abortable(r.output({ input, timeout }), signal);
     const decode = (b) => (encoding === "buffer" ? b : b.toString(encoding));
     const result = {
       command: argv(command, spawn.shell ?? false),
@@ -620,7 +637,8 @@ export async function run(policyOrCage, command, options = {}) {
       stdout: decode(out.stdout),
       stderr: decode(out.stderr),
       violations: await r.violations(),
-      receipt: out.timedOut ? null : r.receipt(),
+      receipt: r.receipt(),
+      truncated: out.truncated,
     };
     if (out.timedOut) throw new TimeoutError(`the run did not end within ${timeout} ms`, result);
     if (check && result.exitCode !== 0) {
@@ -631,7 +649,6 @@ export async function run(policyOrCage, command, options = {}) {
     }
     return result;
   } finally {
-    signal?.removeEventListener("abort", onAbort);
     r.close();
   }
 }

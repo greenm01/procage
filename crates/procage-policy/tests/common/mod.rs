@@ -282,6 +282,7 @@ pub fn build() -> Policy {
         FsTarget::Glob(glob("/opt/**/*.so")),
     ));
     p.net = Network::Loopback(Ports::Any);
+    p.accept.insert(Construct::NetLoopback);
     p.process.fork = true;
     p.ipc.posix_shm = true;
     p

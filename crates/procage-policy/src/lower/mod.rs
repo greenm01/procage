@@ -333,6 +333,13 @@ impl fmt::Display for CapabilityGap {
                     self.construct
                 )?
             }
+            GapKind::Approximation if self.construct == Construct::NetLoopback => write!(
+                f,
+                "only approximated: {LOOPBACK_MACOS_NOTE}. Accept it with \
+                 LowerOptions::allow(Construct::NetLoopback) (Python: \
+                 allow=[\"net-loopback\"], Node.js: allow: [\"net-loopback\"]), or use \
+                 Network::Proxy, which lets nothing listen"
+            )?,
             GapKind::Approximation => {
                 f.write_str("only approximated (allow it by name to accept)")?
             }
@@ -737,6 +744,13 @@ pub fn lower(policy: &Policy, target: Target, options: &LowerOptions) -> Result<
         }
     }
 }
+
+/// What [`Construct::NetLoopback`] approximates on macOS: Seatbelt's
+/// `localhost` is every address of the machine, and it checks no peer when a
+/// connection is accepted.
+pub const LOOPBACK_MACOS_NOTE: &str = "a listener may bind every address of this machine, so \
+     other machines on its networks may connect to it at the allowed ports; no connection leaves \
+     the machine";
 
 /// Collects outcomes into gaps and degradations.
 struct Ledger<'a> {

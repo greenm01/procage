@@ -17,7 +17,7 @@ use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use napi::bindgen_prelude::{Buffer, FnArgs, Function, Object, ToNapiValue};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -41,6 +41,7 @@ fn hinted(
     gaps: Option<serde_json::Value>,
     hint: Option<String>,
 ) -> Error {
+    let hint = hint.map(|h| common::hint(&h, Spelling::JavaScript));
     let mut doc = serde_json::json!({ "kind": kind, "message": message, "hint": hint });
     if let Some(gaps) = gaps {
         doc["gaps"] = gaps;
@@ -131,20 +132,13 @@ impl Policy {
     /// which becomes the policy's `workdir`: where its runs start.
     #[napi(factory)]
     pub fn preset(name: String, workspace: Option<String>) -> Result<Policy> {
-        use pp::presets;
-        let root = || -> Result<AbsPath> {
+        let inner = common::preset(&name, || {
             let path = workspace
                 .as_deref()
-                .ok_or_else(|| policy_error(format!("preset {name} needs a workspace")))?;
-            AbsPath::new(path).map_err(|e| policy_error(format!("workspace {path}: {e}")))
-        };
-        let inner = match name.as_str() {
-            "minimal" => presets::minimal(),
-            "agent_readonly" => presets::agent_readonly(&root()?),
-            "agent_workspace" => presets::agent_workspace(&root()?),
-            "build" => presets::build(&root()?),
-            _ => return Err(policy_error(format!("no preset {name}"))),
-        };
+                .ok_or_else(|| format!("preset {name} needs a workspace"))?;
+            AbsPath::new(path).map_err(|e| format!("workspace {path}: {e}"))
+        })
+        .map_err(policy_error)?;
         Ok(Policy { inner })
     }
 
@@ -251,6 +245,12 @@ pub struct CageOptionsJs {
     pub decide_timeout_ms: Option<f64>,
     /// Offer the decider loopback and private addresses too.
     pub decide_local: Option<bool>,
+    /// Entries of the writable trees a run may visit (1,000,000).
+    pub walk_limit: Option<f64>,
+    /// Trees whose protected files may have another name.
+    pub link_exempt: Option<Vec<String>>,
+    /// Bytes of each stream `output` keeps (64 MiB).
+    pub output_limit: Option<f64>,
 }
 
 /// A flow the egress allowlist does not allow, offered to the cage's
@@ -352,6 +352,7 @@ pub struct Cage {
     inner: Arc<procage::Cage>,
     relaxed: Vec<String>,
     new_pty: bool,
+    output_limit: usize,
 }
 
 /// What `spawn` is given.
@@ -397,6 +398,9 @@ impl Cage {
             profile_cache: None,
             decide_timeout_ms: None,
             decide_local: None,
+            walk_limit: None,
+            link_exempt: None,
+            output_limit: None,
         });
         let lower = common::lower_options(
             o.accept_spawn_snapshot.unwrap_or(false),
@@ -407,6 +411,9 @@ impl Cage {
             CageOptions::default().with_lower(lower),
             o.cgroup.as_deref().map(std::path::Path::new),
         );
+        let exempt: Vec<_> = o.link_exempt.iter().flatten().map(PathBuf::from).collect();
+        // Whole and not negative: the module checked them.
+        options = common::with_walks(options, o.walk_limit.map(|n| n as usize), &exempt);
         if o.violations.unwrap_or(false) {
             options = options.with_violations();
         }
@@ -454,6 +461,7 @@ impl Cage {
             inner: Arc::new(inner),
             relaxed,
             new_pty: common::has_new_pty(&policy.inner),
+            output_limit: o.output_limit.map_or(common::OUTPUT_LIMIT, |n| n as usize),
         })
     }
 
@@ -494,7 +502,7 @@ impl Cage {
         options: Option<SpawnOptionsJs>,
     ) -> Result<Object<'env>> {
         let cage = self.inner.clone();
-        let new_pty = self.new_pty;
+        let (new_pty, output_limit) = (self.new_pty, self.output_limit);
         blocking(env, move || {
             let (program, rest) = argv
                 .split_first()
@@ -531,6 +539,7 @@ impl Cage {
             Ok(Run {
                 pid: child.id(),
                 child: Arc::new(Mutex::new(Some(child))),
+                output_limit,
                 stdin: Arc::new(Mutex::new(None)),
                 stdout: Arc::new(Mutex::new(None)),
                 stderr: Arc::new(Mutex::new(None)),
@@ -563,6 +572,8 @@ pub struct OutputJs {
     pub stderr: Buffer,
     /// The timeout passed first; the run was ended.
     pub timed_out: bool,
+    /// Output past the cage's limit was dropped.
+    pub truncated: bool,
 }
 
 /// One denial the sandbox reported.
@@ -634,38 +645,20 @@ fn exit_of(status: std::process::ExitStatus) -> ExitJs {
     }
 }
 
-type Shared = Arc<Mutex<Option<Child>>>;
+type Shared = Arc<common::Shared>;
 type Slot<T> = Arc<Mutex<Option<T>>>;
 
+fn closed(_: common::Closed) -> Error {
+    fail("SpawnError", "the run is closed".into(), None)
+}
+
 fn with<T>(child: &Shared, f: impl FnOnce(&mut Child) -> T) -> Result<T> {
-    let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut() {
-        Some(c) => Ok(f(c)),
-        None => Err(fail("SpawnError", "the run is closed".into(), None)),
-    }
+    common::with(child, f).map_err(closed)
 }
 
-/// Polls until exit or `timeout`; the handle's lock is held per poll only,
-/// so `kill` gets through.
-fn wait_for(child: &Shared, timeout: Option<Duration>) -> Result<Option<std::process::ExitStatus>> {
-    let start = Instant::now();
-    loop {
-        match with(child, |c| c.try_wait())? {
-            Ok(Some(status)) => return Ok(Some(status)),
-            Ok(None) => {}
-            Err(e) => return Err(io_error(e)),
-        }
-        if timeout.is_some_and(|t| start.elapsed() >= t) {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn read_all(mut r: impl Read) -> Vec<u8> {
-    let mut out = Vec::new();
-    let _ = r.read_to_end(&mut out);
-    out
+/// A timeout in milliseconds.
+fn millis(timeout: Option<f64>) -> Result<Option<Duration>> {
+    common::timeout(timeout, Duration::from_millis(1)).map_err(type_error)
 }
 
 /// Reads at most `size` bytes from the stream in `slot`: `None` at its end.
@@ -696,6 +689,7 @@ fn read_some<R: Read>(slot: &Slot<R>, size: u32) -> Result<Option<Buffer>> {
 pub struct Run {
     pid: u32,
     child: Shared,
+    output_limit: usize,
     stdin: Slot<ChildStdin>,
     stdout: Slot<ChildStdout>,
     stderr: Slot<ChildStderr>,
@@ -715,15 +709,20 @@ impl Run {
     #[napi(ts_return_type = "Promise<ExitJs>")]
     pub fn wait<'env>(&self, env: &'env Env) -> Result<Object<'env>> {
         let child = self.child.clone();
-        blocking(env, move || match wait_for(&child, None)? {
-            Some(status) => Ok(exit_of(status)),
-            None => Err(fail("SpawnError", "the run did not end".into(), None)),
+        blocking(env, move || {
+            match common::wait_for(&child, None)
+                .map_err(closed)?
+                .map_err(io_error)?
+            {
+                Some(status) => Ok(exit_of(status)),
+                None => Err(fail("SpawnError", "the run did not end".into(), None)),
+            }
         })
     }
 
     /// Writes `input` (then closes standard input), reads standard output
-    /// and error to the end and waits; after `timeoutMs` the run is ended
-    /// and `timedOut` set.
+    /// and error and waits for the child's exit, which ends the run; after
+    /// `timeoutMs` the run is ended and `timedOut` set.
     #[napi(ts_return_type = "Promise<OutputJs>")]
     pub fn output<'env>(
         &self,
@@ -733,41 +732,34 @@ impl Run {
     ) -> Result<Object<'env>> {
         let child = self.child.clone();
         let input = input.map(|b| b.to_vec());
-        let timeout = timeout_ms.map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0));
+        let timeout = millis(timeout_ms)?;
+        let output_limit = self.output_limit;
         blocking(env, move || {
-            let (stdin, stdout, stderr) = with(&child, |c| {
-                (c.take_stdin(), c.take_stdout(), c.take_stderr())
+            let collecting = with(&child, |c| {
+                common::Collecting::start(c, input, output_limit)
             })?;
-            let writer = stdin.map(|mut w| {
-                std::thread::spawn(move || {
-                    if let Some(data) = input {
-                        let _ = w.write_all(&data);
+            let ended = common::finished(&child, timeout)
+                .map_err(closed)?
+                .map_err(io_error)?;
+            let exit = match ended {
+                Some(status) => exit_of(status),
+                None => {
+                    // Ending the run closes the pipes, so the readers finish.
+                    with(&child, |c| c.kill())?.map_err(io_error)?;
+                    ExitJs {
+                        exit_code: None,
+                        signal: Some("SIGKILL".into()),
                     }
-                })
-            });
-            let out = stdout.map(|r| std::thread::spawn(move || read_all(r)));
-            let err = stderr.map(|r| std::thread::spawn(move || read_all(r)));
-            let ended = wait_for(&child, timeout)?;
-            if ended.is_none() {
-                // Ending the run closes the pipes, so the readers finish.
-                let _ = with(&child, |c| c.kill());
-            }
-            if let Some(w) = writer {
-                let _ = w.join();
-            }
-            let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
-                h.map(|h| h.join().unwrap_or_default()).unwrap_or_default()
+                }
             };
-            let exit = ended.map(exit_of).unwrap_or(ExitJs {
-                exit_code: None,
-                signal: Some("SIGKILL".into()),
-            });
+            let read = collecting.finish();
             Ok(OutputJs {
                 exit_code: exit.exit_code,
                 signal: exit.signal,
-                stdout: join(out).into(),
-                stderr: join(err).into(),
+                stdout: read.stdout.unwrap_or_default().into(),
+                stderr: read.stderr.unwrap_or_default().into(),
                 timed_out: ended.is_none(),
+                truncated: read.truncated,
             })
         })
     }
@@ -830,10 +822,17 @@ impl Run {
         })
     }
 
-    /// Closes the taken standard input.
+    /// Closes the taken standard input, once a write in progress is done:
+    /// that holds the pipe until the child has read it, and the event loop
+    /// does not wait for that.
     #[napi]
     pub fn end_stdin(&self) {
-        drop(self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Ok(mut guard) = self.stdin.try_lock() {
+            guard.take();
+            return;
+        }
+        let slot = self.stdin.clone();
+        std::thread::spawn(move || drop(lock(&slot).take()));
     }
 
     /// Takes the run's violation stream, once.
@@ -867,7 +866,7 @@ impl Run {
     pub fn next_violation<'env>(&self, env: &'env Env, timeout_ms: f64) -> Result<Object<'env>> {
         let slot = self.violations.clone();
         let child = self.child.clone();
-        let limit = Duration::from_secs_f64(timeout_ms.max(0.0) / 1000.0);
+        let limit = millis(Some(timeout_ms))?.unwrap_or(Duration::MAX);
         blocking(env, move || {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             let Some((rx, completed)) = guard.as_mut() else {

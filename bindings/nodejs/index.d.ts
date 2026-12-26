@@ -182,6 +182,12 @@ export interface CageOptions {
    * name that resolves to one stays refused.
    */
   decideLocal?: boolean;
+  /** How many entries of the writable trees a run may visit to find the files it must protect (1 000 000). */
+  walkLimit?: number;
+  /** Trees whose protected files may have another name (a hard link), such as a clone's `.git/objects`. */
+  linkExempt?: Iterable<string | URL>;
+  /** How many bytes of each stream `output()` and `run` keep (64 MiB); `truncated` says when there was more. */
+  outputLimit?: number;
 }
 
 export interface SpawnOptions {
@@ -270,9 +276,12 @@ export class Run implements Disposable, AsyncDisposable {
    */
   violationStream(options?: { signal?: AbortSignal }): AsyncGenerator<Violation, void, undefined>;
   wait(): Promise<Exit>;
-  /** Collects the output; a stream already taken rejects with `ProcageError`. */
+  /**
+   * Collects the output and ends the run with the command; a stream already
+   * taken rejects with `ProcageError`.
+   */
   output(options?: { input?: string | Uint8Array; timeout?: number }): Promise<
-    Exit & { stdout: Buffer; stderr: Buffer; timedOut: boolean }
+    Exit & { stdout: Buffer; stderr: Buffer; timedOut: boolean; truncated: boolean }
   >;
   kill(): void;
   violations(): Promise<Violation[]>;
@@ -350,6 +359,8 @@ export interface Result<Out> extends Exit {
   stderr: Out;
   violations: Violation[];
   receipt: Receipt | null;
+  /** Output past the cage's `outputLimit` was dropped. */
+  truncated: boolean;
 }
 
 export interface RunOptions extends SpawnOptions {

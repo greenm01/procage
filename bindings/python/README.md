@@ -20,15 +20,22 @@ platform runs the binding's tests in CI on 3.11, 3.15 and 3.15t.
 import procage
 
 policy = procage.Policy.preset("agent_workspace", workspace="/abs/project")
-done = procage.run(policy, "make test", shell=True, text=True, timeout=600)
+cage = procage.Cage(policy, accept_spawn_snapshot=True)
+done = procage.run(cage, "make test", shell=True, text=True, timeout=600)
 print(done.returncode, done.stdout)
 ```
+
+`accept_spawn_snapshot=True` matters on Linux only: the protected files of a
+writable workspace are the ones there when the run starts. A Linux host
+without unprivileged user namespaces cannot protect them at all and says so;
+`relax=["waive:trust-handoff"]` accepts that. `agent_readonly` needs neither.
 
 A run starts in the policy's `workdir` (a preset's workspace;
 `Policy.workspace` reads it) unless `cwd=` says otherwise.
 `procage.run` reads like `subprocess.run`: `text=`, `check=` (raises
-`subprocess.CalledProcessError`), `shell=`, `input=`, `timeout=`; paths may
-be `pathlib.Path`.
+`subprocess.CalledProcessError`), `shell=`, `input=`, `timeout=` (raises
+`TimeoutExpired`, whose `result` holds the output until then); paths may be
+`pathlib.Path`.
 
 `agent_workspace` lets the command read and write the workspace, run the
 system's programs and nothing else: no network, no secrets of the user's

@@ -1045,6 +1045,9 @@ pub procage::SpawnError::NoRuntime
 pub procage::SpawnError::Path
 pub procage::SpawnError::Path::error: core::io::error::Error
 pub procage::SpawnError::Path::path: std::path::PathBuf
+pub procage::SpawnError::Program
+pub procage::SpawnError::Program::error: core::io::error::Error
+pub procage::SpawnError::Program::program: std::path::PathBuf
 pub procage::SpawnError::ProgramLink
 pub procage::SpawnError::ProgramLink::link: std::path::PathBuf
 pub procage::SpawnError::ProgramLink::program: std::path::PathBuf

@@ -725,3 +725,29 @@ fn runtime_base_reads_library_files_only() {
         );
     }
 }
+
+/// Every field of a policy that changes what a run may do or accepts is in a
+/// diff.
+#[test]
+fn a_diff_names_the_network_workdir_and_accept_settings() {
+    let a = presets::agent_workspace(&AbsPath::new("/work").unwrap());
+    type Edit = fn(&mut Policy);
+    let changes: [(&str, Edit); 3] = [
+        ("network", |p| p.net = procage_policy::Network::All),
+        ("workdir", |p| p.workdir = None),
+        ("accept", |p| p.accept.clear()),
+    ];
+    for (name, change) in changes {
+        let mut b = a.clone();
+        change(&mut b);
+        let options = both(&a, &b, Target::MacOs);
+        let d = diff(&a, &b, &[Target::MacOs], &options).unwrap();
+        assert_eq!(d.settings, [(Target::MacOs, name)], "{name}");
+        assert!(
+            diff(&b, &b, &[Target::MacOs], &options)
+                .unwrap()
+                .settings
+                .is_empty()
+        );
+    }
+}

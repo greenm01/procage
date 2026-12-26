@@ -271,6 +271,8 @@ why the numbering has gaps.
 | R-40 | Repository-shaped directories | Git treats a directory with its layout (`HEAD`, `objects`, `refs`) as a repository whatever its name; a host tool that runs git inside one the child prepared loads its `config`. No name rule can deny a layout, so procage detects it: the handoff audit lists every git directory the run created (by name or by layout) and every control file (`config`, `config.worktree`, `commondir`, `hooks`) of one that the run created or changed. | macOS, Linux | detect | detected | tests/escape_macos.rs::r40_repository_shaped_directories_are_reported, tests/escape_linux.rs::r40_repository_shaped_directories_are_reported, tests/escape_macos.rs::r40_the_audit_covers_every_writable_place | — |
 | R-41 | Covers the host takes off | On Linux tier T1 a class or hidden path is covered by a mount. When a program outside the sandbox replaces the covered file by a rename (an editor's atomic save, `git config`), the kernel removes the mount and the new file lies open. The run's first process watches its mounts and covers the path again at once; a path that can no longer be covered ends the run. A program that polls can win the moment between the two. | Linux | mitigate | partial | tests/escape_linux.rs::r41_a_file_the_host_replaces_stays_covered, tests/escape_linux.rs::r41_a_hidden_file_that_becomes_a_link_ends_the_run | — |
 | R-42 | Directories closed to the set-up | The set-up looks for what to cover and cannot search a directory of the caller's own (mode 000). The child runs as the owner, opens it again and reaches what lay in it. Such a directory is covered itself. | Linux | mitigate | mitigated | tests/escape_linux.rs::r42_a_closed_directory_is_no_proof_of_absence | — |
+| R-43 | Leftovers that harm the caller | The child nests directories in its private temporary directory so deep, or closes them, that removing them overflows the caller's stack, takes minutes or fails. The removal uses constant stack and descriptors, follows no link, opens what was closed, and works on the caller's thread for at most a second. | macOS, Linux | mitigate | mitigated | tests/escape_macos.rs::r43_what_a_run_leaves_behind_is_removed, tests/escape_linux.rs::r43_what_a_run_leaves_behind_is_removed | — |
+| R-44 | A listener beyond loopback | With loopback access the child listens on every address of the machine, and other machines connect to it. On Linux the run's supervisor binds loopback addresses only. On macOS Seatbelt's `localhost` is every address of the machine and nothing is checked when a connection is accepted, so `net-loopback` is an approximation, refused until accepted by name (the `build` preset accepts it). | macOS, Linux | mitigate | partial | tests/escape_macos.rs::r44_a_listener_beyond_loopback_needs_consent, tests/escape_linux.rs::r44_a_listener_stays_on_loopback | — |
 
 ### Harness responsibilities
 
@@ -335,6 +337,8 @@ why the numbering has gaps.
   without a PID namespace (`Signals::SameUser`, `Cage::exec`) has no first
   process to restore covers: there the new file stays open for the rest of
   the run. Do not change protected files from outside during such a run.
+- **R-44** On macOS, once `net-loopback` is accepted, other machines may
+  reach what the run listens on, at the allowed ports, while it runs.
 - **R-39** On Linux tier T1 only what exists at spawn is covered (the
   class's spawn-snapshot approximation, accepted by name): a `.git`, a
   control file or a nested git directory created during the run is not

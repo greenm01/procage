@@ -285,6 +285,13 @@ fn spawns() -> Vec<(&'static str, SpawnError)> {
         Fd => [SpawnError::Fd { fd: 9 }],
         Tmpdir => [SpawnError::Tmpdir(io())],
         Workdir => [SpawnError::Workdir { path: "/w".into(), error: io() }],
+        Program => [
+            SpawnError::Program { program: "jq".into(), error: io() },
+            SpawnError::Program {
+                program: "/w/run".into(),
+                error: std::io::Error::from_raw_os_error(libc::EACCES),
+            },
+        ],
         Walk => [SpawnError::Walk { root: "/w".into(), limit: 10 }],
         MountMoved => [
             SpawnError::MountMoved { path: "/m".into(), link: Some("/l".into()) },

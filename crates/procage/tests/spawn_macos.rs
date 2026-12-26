@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use procage::macos::{CageExt, CageOptionsExt, testing};
 use procage::policy::presets;
 use procage::policy::{
-    AbsPath, Access, Base, EnvPolicy, Exec, FsRule, FsTarget, Glob, Grant, GrantName,
+    AbsPath, Access, Base, Construct, EnvPolicy, Exec, FsRule, FsTarget, Glob, Grant, GrantName,
     HardDenyClass, Network, Policy, Port, Ports, Tty,
 };
 use procage::policy::{linux, seatbelt};
@@ -176,6 +176,7 @@ fn network_only_as_the_policy_says() {
     let probe = |net: Network| {
         let mut p = base();
         p.net = net;
+        p.accept.insert(Construct::NetLoopback);
         let cage = Cage::new(&p).unwrap();
         let mut cmd = Command::new("/usr/bin/nc");
         cmd.args(["-z", "-n", "-w", "2", "127.0.0.1", &port.to_string()])
@@ -232,7 +233,13 @@ fn a_target_the_policy_does_not_let_run_is_refused() {
     let cage = Cage::new(&p).unwrap();
     let marker = w.join("marker");
     match cage.spawn(&mut command("/usr/bin/touch", &[&marker])) {
-        Err(SpawnError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}"),
+        Err(SpawnError::Program { error, .. }) => {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "{error}"
+            );
+        }
         other => panic!("expected a permission error, got {other:?}"),
     }
     assert!(!marker.exists());

@@ -601,7 +601,7 @@ impl Cage {
         launch.release(command);
         match spawned {
             Ok(inner) => Ok(self.adopt(launch, crate::unix::Proc::Std(inner))),
-            Err(e) => Err(launch.abandon(e)),
+            Err(e) => Err(crate::unix::named(launch.abandon(e), command)),
         }
     }
 
@@ -755,7 +755,7 @@ impl Cage {
     /// nothing would remove the directory), the environment (see
     /// [`Cage::spawn`]) and a program that cannot be found. A failure after
     /// that ([`SpawnError::Apply`], [`Unsupported::ApplyMethod`] from the
-    /// enforcement check, or [`SpawnError::Io`] from `execvp`)
+    /// enforcement check, or [`SpawnError::Program`] from `execvp`)
     /// leaves the process partly confined: the caller should exit.
     ///
     /// ```no_run
@@ -830,7 +830,10 @@ impl Cage {
             // On success `exec` does not return; the run marker (forking
             // policies) is never searched: there is no handle.
             Ok(prepared) => match self.audit.before_spawn(&args.grants) {
-                Ok(_) => prepared.failed(command.exec()),
+                Ok(_) => {
+                    let e = command.exec();
+                    crate::unix::named(prepared.failed(e), command)
+                }
                 Err(found) => {
                     lease.end(true, true);
                     SpawnError::HardLinks(found)
@@ -890,11 +893,11 @@ impl Cage {
         let mut link = None;
         if self.plan.hygiene.exec.program_only() {
             // The one program the run may execute, for this spawn only.
-            let allowance = crate::unix::program_allowance(command)?;
+            let allowance = crate::unix::program_allowance(command).map_err(|e| e.of(command))?;
             tokens.push(spawn::program_token(lib, &allowance.program)?);
             link = allowance.link.map(|l| (l, allowance.program));
         } else if matches!(session, sys::Session::Keep | sys::Session::Lead) {
-            crate::unix::find_program(command).map_err(SpawnError::Io)?;
+            crate::unix::find_program(command).map_err(|e| crate::unix::not_started(command, e))?;
         }
         let bytecode = self.take_run(lib, lease)?;
         let marker = lease
@@ -1335,7 +1338,7 @@ fn cage_audit(
             .map(|a| PathBuf::from(std::ffi::OsStr::from_bytes(a.as_bytes())))
     })
     .map_err(|setting| CageError::Unsupported(Unsupported::Setting { setting }))?;
-    let targets = crate::audit::Targets::new(policy, class_paths, sys::uid()).exempting(exempt);
+    let targets = crate::audit::Targets::new(policy, class_paths, sys::euid()).exempting(exempt);
     Ok(crate::audit::CageAudit::new(
         policy, options, targets, homes,
     ))

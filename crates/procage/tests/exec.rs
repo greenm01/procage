@@ -424,7 +424,9 @@ fn a_missing_program_is_refused(tier: &str) {
     for program in ["/nonexistent/procage-program", "procage-no-such-program"] {
         let err = cage.exec(&mut Command::new(program), &SpawnArgs::new());
         match &err {
-            SpawnError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{err}"),
+            SpawnError::Program { error, .. } => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{err}");
+            }
             other => panic!("{tier}: {other}"),
         }
         assert!(err.to_string().contains("procage"), "{err}");

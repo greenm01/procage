@@ -65,6 +65,10 @@ Run:
   --profile-cache DIR    macOS: keep compiled policies in DIR, so that later
                          runs start faster. DIR must be yours alone: who can
                          write it decides what your runs may do
+  --walk-limit N         How many entries of the writable trees a run may
+                         visit to find protected files (default 1000000)
+  --link-exempt PATH     Protected files at or below PATH may have another
+                         name (hard link), e.g. a clone's .git/objects
   --no-violations        Do not record denials
   --receipt FILE         Write the run's receipt (JSON) to FILE
   --report FILE          Write the run report (JSON) to FILE
@@ -109,6 +113,8 @@ Options:
   --accept CONSTRUCT     Accept an approximation (see procage help run)
   --cgroup DIR           The runs' cgroup directory (see procage help run)
   --profile-cache DIR    Keep compiled policies in DIR (see procage help run)
+  --walk-limit N         Entries a run may visit (see procage help run)
+  --link-exempt PATH     Allow other names below PATH (see procage help run)
   --json                 One JSON document on standard output
   -h, --help             Print this help
 
@@ -137,6 +143,8 @@ Options:
   --accept CONSTRUCT     Accept an approximation (see procage help run)
   --cgroup DIR           The runs' cgroup directory (see procage help run)
   --profile-cache DIR    Keep compiled policies in DIR (see procage help run)
+  --walk-limit N         Entries a run may visit (see procage help run)
+  --link-exempt PATH     Allow other names below PATH (see procage help run)
   --json                 One JSON document on standard output
   -h, --help             Print this help
 

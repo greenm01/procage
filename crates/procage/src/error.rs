@@ -562,16 +562,24 @@ pub enum SpawnError {
     },
     /// The run's private temporary directory could not be created.
     Tmpdir(io::Error),
-    /// The policy's `workdir`, which the command would start in (it names
-    /// no directory), cannot be used.
+    /// The directory the command would start in cannot be used: the
+    /// command's own, or the policy's `workdir` when it names none.
     Workdir {
         /// The directory.
         path: PathBuf,
         /// Why.
         error: io::Error,
     },
-    /// A writable tree has more entries than the walk for hard-deny paths
-    /// may visit (Linux).
+    /// The command's program could not be started: not found, or not
+    /// executable for the command.
+    Program {
+        /// The program as the command names it.
+        program: PathBuf,
+        /// Why.
+        error: io::Error,
+    },
+    /// A tree has more entries than a spawn may visit to find what the
+    /// policy protects or hides in it (Linux).
     Walk {
         /// The tree.
         root: PathBuf,
@@ -655,9 +663,12 @@ impl fmt::Display for SpawnError {
             SpawnError::Workdir { path, error } => {
                 write!(f, "cannot start in the workdir {}: {error}", path.display())
             }
+            SpawnError::Program { program, error } => {
+                write!(f, "cannot start {}: {error}", program.display())
+            }
             SpawnError::Walk { root, limit } => write!(
                 f,
-                "{} has more than {limit} entries to search for hard-deny paths",
+                "{} has more than {limit} entries to search for protected and hidden paths",
                 root.display()
             ),
             SpawnError::MountMoved { path, link } => {
@@ -778,9 +789,17 @@ impl SpawnError {
                 "the host refused the step `{step}`: run where the kernel allows it (inside a \
                  container, check its seccomp and AppArmor profiles)"
             ),
-            SpawnError::Io(e) if e.kind() == io::ErrorKind::NotFound => {
-                "name the program by its path, or set PATH on the command".into()
-            }
+            SpawnError::Program { error, .. } => match error.kind() {
+                io::ErrorKind::NotFound => {
+                    "name the program by its path, or set PATH on the command".into()
+                }
+                io::ErrorKind::PermissionDenied => {
+                    "make the file executable, or let the policy execute it \
+                     (Cage::explain names the rule that decides)"
+                        .into()
+                }
+                _ => return None,
+            },
             SpawnError::Io(_) => return None,
             SpawnError::Script { program } => format!(
                 "start its interpreter as the program (for example `python3 {}`)",
@@ -831,18 +850,6 @@ impl From<Unsupported> for SpawnError {
 impl From<GrantError> for SpawnError {
     fn from(e: GrantError) -> Self {
         SpawnError::Grant(e)
-    }
-}
-
-impl From<crate::unix::AllowanceError> for SpawnError {
-    fn from(e: crate::unix::AllowanceError) -> Self {
-        match e {
-            crate::unix::AllowanceError::Io(e) => SpawnError::Io(e),
-            crate::unix::AllowanceError::Script(program) => SpawnError::Script { program },
-            crate::unix::AllowanceError::Interpreter(program, reason) => {
-                SpawnError::Interpreter { program, reason }
-            }
-        }
     }
 }
 

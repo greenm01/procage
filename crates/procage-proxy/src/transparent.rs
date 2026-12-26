@@ -7,11 +7,11 @@
 use std::net::TcpStream;
 
 use crate::socks::{Target, read, target};
-use crate::{Protocol, Reason, Refusal, Shared, shown};
+use crate::{Client, Protocol, Reason, Refusal, Shared, shown};
 
 /// The record, the decision and the connect; the upstream connection on
 /// success (nothing to send first).
-pub(crate) fn handshake(shared: &Shared, client: &mut TcpStream) -> Option<(TcpStream, Vec<u8>)> {
+pub(crate) fn handshake(shared: &Shared, client: &mut Client) -> Option<(TcpStream, Vec<u8>)> {
     let [kind] = read::<1>(client)?;
     let refuse = |host: &[u8], port: u16, reason: Reason| {
         shared.refuse(Refusal {

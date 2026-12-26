@@ -45,7 +45,8 @@
 //!   [`SERVICE_ABSTRACT_LINUX`].
 //! - `container-engines`: [`ENGINE_SOCKETS_LINUX`],
 //!   [`ENGINE_SOCKET_DIRS_LINUX`], and in every runtime directory
-//!   [`ENGINE_RUNTIME_LINUX`] and [`ENGINE_RUNTIME_DIRS_LINUX`].
+//!   [`ENGINE_RUNTIME_LINUX`] and [`ENGINE_RUNTIME_DIRS_LINUX`]; in every
+//!   home [`ENGINE_HOME_LINUX`].
 //!
 //! Connecting to them is denied under every network setting. With the
 //! network off and no `ipc.unix_sockets`, seccomp refuses every socket, so
@@ -78,7 +79,9 @@
 //! private temporary directory is writable, so Landlock cannot keep the
 //! trust-handoff names out of it. `agent_readonly` therefore builds a cage
 //! on macOS and both Linux tiers without options; the plan, `explain` and
-//! every receipt list the approximation.
+//! every receipt list the approximation. `build` also accepts
+//! [`Construct::NetLoopback`](crate::Construct::NetLoopback), which on macOS
+//! lets a test server listen on every address of the machine.
 //!
 //! Every preset keeps the default [`Lifetime::Run`](crate::Lifetime::Run):
 //! the processes a forking preset's child starts end with the run. On Linux
@@ -101,19 +104,33 @@ use crate::policy::{
     PresetTag, Signals,
 };
 
-/// Secrets, relative to each home.
+/// Secrets, relative to each home: private keys, and the files in which
+/// tools keep logins and tokens. An agent's own login is among them, since a
+/// cage holds the commands an agent runs, not the agent.
 pub const SECRETS_HOME: &[&str] = &[
     ".aws",
+    ".azure",
+    ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".config/containers/auth.json",
     ".config/gcloud",
     ".config/gh",
+    ".config/git/credentials",
     ".docker/config.json",
+    ".gem/credentials",
     ".git-credentials",
     ".gnupg",
     ".kube",
+    ".local/share/opencode/auth.json",
+    ".local/share/opencode/mcp-auth.json",
     ".netrc",
+    ".npmrc",
+    ".pgpass",
     ".pypirc",
     ".ssh",
+    ".terraform.d/credentials.tfrc.json",
     "Library/Application Support/BraveSoftware",
     "Library/Application Support/Firefox",
     "Library/Application Support/Google/Chrome",
@@ -238,6 +255,8 @@ pub const HANDOFF_HOME: &[&str] = &[
     ".cargo/bin",
     ".local/bin",
     ".ssh/config",
+    // Claude Code: MCP servers' `command`, and which folders are trusted.
+    ".claude.json",
     ".codeium/windsurf/hooks.json",
     ".codeium/windsurf/mcp_config.json",
     ".config/devin/config.json",
@@ -305,23 +324,35 @@ pub const LINUX_HOMES: &[&str] = &["/home/*", "/root"];
 /// Linux: secrets, relative to each home.
 pub const SECRETS_HOME_LINUX: &[&str] = &[
     ".aws",
+    ".azure",
+    ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
     ".config/BraveSoftware",
     ".config/chromium",
+    ".config/containers/auth.json",
     ".config/gcloud",
     ".config/gh",
+    ".config/git/credentials",
     ".config/google-chrome",
     ".config/microsoft-edge",
     ".docker/config.json",
+    ".gem/credentials",
     ".git-credentials",
     ".gnupg",
     ".kube",
     ".local/share/keyrings",
+    ".local/share/opencode/auth.json",
+    ".local/share/opencode/mcp-auth.json",
     ".mozilla",
     ".netrc",
+    ".npmrc",
     ".password-store",
+    ".pgpass",
     ".pypirc",
     ".ssh",
+    ".terraform.d/credentials.tfrc.json",
 ];
 
 /// Linux: persistence locations, relative to each home.
@@ -388,6 +419,9 @@ pub const ENGINE_RUNTIME_LINUX: &[&str] = &[
     "docker.sock",
     "podman/podman.sock",
 ];
+
+/// Linux: container-engine sockets, relative to each home (Docker Desktop).
+pub const ENGINE_HOME_LINUX: &[&str] = &[".docker/desktop/docker.sock"];
 
 /// Linux: container-engine directories, relative to each runtime directory.
 pub const ENGINE_RUNTIME_DIRS_LINUX: &[&str] = &["podman"];
@@ -545,6 +579,7 @@ pub fn linux_socket_paths(class: HardDenyClass) -> Option<SocketPaths> {
             system_dirs: abs(SERVICE_SOCKET_DIRS_LINUX),
             runtime: strings(SERVICE_RUNTIME_LINUX),
             runtime_dirs: strings(SERVICE_RUNTIME_DIRS_LINUX),
+            home: Vec::new(),
             abstract_prefixes: strings(SERVICE_ABSTRACT_LINUX),
         },
         HardDenyClass::ContainerEngines => SocketPaths {
@@ -553,6 +588,7 @@ pub fn linux_socket_paths(class: HardDenyClass) -> Option<SocketPaths> {
             system_dirs: abs(ENGINE_SOCKET_DIRS_LINUX),
             runtime: strings(ENGINE_RUNTIME_LINUX),
             runtime_dirs: strings(ENGINE_RUNTIME_DIRS_LINUX),
+            home: strings(ENGINE_HOME_LINUX),
             abstract_prefixes: Vec::new(),
         },
         _ => return None,
@@ -616,6 +652,8 @@ pub fn agent_workspace(root: &AbsPath) -> Policy {
 pub fn build(root: &AbsPath) -> Policy {
     let mut p = workspace("build", root, &[Access::Write, Access::Exec]);
     p.net = Network::Loopback(Ports::Any);
+    // On macOS a test server may listen on every address of the machine.
+    p.accept.insert(crate::Construct::NetLoopback);
     p.ipc.unix_sockets = alloc::vec![root.clone()];
     p
 }

@@ -44,6 +44,7 @@ The child gets `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (and their lower-case
 - **One canonical host.** The host a request names (a `CONNECT` target, an absolute `http://` URI, a SOCKS5 name or address) is parsed once: lower case, one trailing dot removed, A-labels only. That value is checked and connected to. NUL and control bytes, percent encoding, userinfo, non-ASCII names and a `Host` header that differs from the URI are refused.
 - **Addresses are addresses.** Every IPv4 notation (`2130706433`, `0x7f.1`, `017700000001`, `127.1`) and IPv4-mapped IPv6 read as the address they are, and need a range entry.
 - **Resolution is checked.** A name the list refuses is never resolved. An allowed name is resolved once; loopback, private, link-local (cloud metadata included), shared and other non-public addresses, also inside mapped or translated IPv6, are refused unless a range entry holds them. The proxy connects only to addresses it checked, and tries the next one after 250 ms (at once after a failure; at most eight), so a dead address or address family does not lose the host. An allowed host that does not resolve or accept gets HTTP 502, not 403.
+- **Plain HTTP is rewritten, once.** An absolute `http://` request is forwarded in origin form with the headers meant for the proxy removed and `Connection: close`, so one connection carries one checked request. A bare CR or LF in the head is refused.
 - **No content.** After the `CONNECT` or SOCKS5 reply the proxy relays bytes unchanged. It never terminates TLS. The allowlist binds host names, not content: a host that serves other sites (shared hosting, domain fronting through a CDN) is reachable with whatever they serve.
 - **Bounded.** By default a run has at most 64 connections and 10 seconds for a handshake and a connect (`with_proxy_limits` changes both); its connections close when the run ends.
 
@@ -134,10 +135,10 @@ let run = proxy.serve(vec![(Protocol::Http, TcpListener::bind("127.0.0.1:0")?)],
 
 ## URL-level rules: bring your own proxy
 
-procage decides per host, never per URL: its proxy does not terminate TLS. For rules on method or path, run your own TLS-terminating proxy and cage the child with `Network::Loopback` at that proxy's port, with the proxy variables on the command. On macOS, T1 and T2 the child then connects to loopback at that port and nowhere else.
+procage decides per host, never per URL: its proxy does not terminate TLS. For rules on method or path, run your own TLS-terminating proxy and cage the child with `Network::Loopback` at that proxy's port, with the proxy variables on the command. The child then connects to this machine at that port and nowhere else. On macOS accept the approximation `net-loopback`: Seatbelt lets a child listen at that port on every address, not only on loopback.
 
 ```rust
-use procage::policy::{Network, Port, Ports};
+use procage::policy::{Construct, LowerOptions, Network, Port, Ports};
 
 policy.net = Network::Loopback(Ports::List([Port::new(8080)?].into()));
 let mut cmd = std::process::Command::new("pip");
@@ -146,7 +147,9 @@ for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
     cmd.env(var, "http://127.0.0.1:8080");
 }
 cmd.env("SSL_CERT_FILE", "/path/to/your-proxy-ca.pem");
-let out = Cage::new(&policy)?.output(&mut cmd)?;
+let accepted = LowerOptions::default().allow(Construct::NetLoopback); // macOS
+let options = CageOptions::default().with_lower(accepted);
+let out = Cage::with_options(&policy, &options)?.output(&mut cmd)?;
 ```
 
 - **CA trust is per client**: `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `CARGO_HTTP_CAINFO`, …, at a path the policy lets the child read. Clients that pin certificates fail.

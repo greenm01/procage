@@ -155,7 +155,7 @@ jobs:
       PROCAGE_EXPECT_TIER: ${{ matrix.tier }}
       # Yama ptrace_scope 1 lets the parent take its descendants' sockets.
       PROCAGE_EXPECT_NET_SUPERVISOR: "1"
-      # The R-33 race canary (SR-001): 10,000 swaps against T1 spawns.
+      # The R-33 race canary: 10,000 swaps against T1 spawns.
       PROCAGE_RACE_ATTEMPTS: "10000"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

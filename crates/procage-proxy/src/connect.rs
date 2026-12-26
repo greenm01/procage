@@ -33,7 +33,8 @@ fn race<T: Send + 'static>(
     if let &[only] = addrs {
         return attempt(only, timeout).map_err(|e| e.kind());
     }
-    let deadline = Instant::now() + timeout;
+    // A timeout past what the clock counts is as good as a day.
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(86_400));
     let mut waiting = in_turn(addrs).into_iter();
     let (tx, rx) = channel();
     let mut running = 0usize;

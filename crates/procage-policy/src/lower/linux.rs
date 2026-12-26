@@ -24,40 +24,20 @@ use crate::policy::{
 use crate::sbpl::DenyReason;
 
 fn deny(syscall: Syscall) -> SeccompRule {
-    SeccompRule {
-        syscall,
-        condition: Condition::Always,
-        action: Action::Eperm,
-        reason: None,
-    }
+    deny_if(syscall, Condition::Always)
 }
 
 fn deny_if(syscall: Syscall, condition: Condition) -> SeccompRule {
-    SeccompRule {
-        syscall,
-        condition,
-        action: Action::Eperm,
-        reason: None,
-    }
+    SeccompRule::new(syscall, condition, Action::Eperm, None)
 }
 
 fn enosys(syscall: Syscall) -> SeccompRule {
-    SeccompRule {
-        syscall,
-        condition: Condition::Always,
-        action: Action::Enosys,
-        reason: None,
-    }
+    SeccompRule::new(syscall, Condition::Always, Action::Enosys, None)
 }
 
 /// `syscall`, answered by the run's supervisor.
 fn supervise(syscall: Syscall) -> SeccompRule {
-    SeccompRule {
-        syscall,
-        condition: Condition::Always,
-        action: Action::Supervise,
-        reason: None,
-    }
+    SeccompRule::new(syscall, Condition::Always, Action::Supervise, None)
 }
 
 /// The rules of a supervised network: TCP stream sockets only (and Unix

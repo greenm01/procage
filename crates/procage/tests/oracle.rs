@@ -515,7 +515,7 @@ fn exec(cage: &Cage, grants: &SpawnArgs, program: &Path) -> Kernel {
             Ok(s) => Kernel::Unresolved(s.code().unwrap_or(-1)),
             Err(e) => Kernel::Unresolved(e.raw_os_error().unwrap_or(-1)),
         },
-        Err(SpawnError::Io(e)) => classify(e.raw_os_error().unwrap_or(-1)),
+        Err(SpawnError::Program { error, .. }) => classify(error.raw_os_error().unwrap_or(-1)),
         Err(SpawnError::Apply { errno, .. }) => classify(errno),
         Err(e) => panic!("spawning {}: {e}", program.display()),
     }

@@ -495,7 +495,12 @@ impl Cage {
         proc_links(&mut plan, &rules, &options.lower.allow_degrade, target)?;
         let runtime = services::runtime_dirs(&options.runtime_dirs);
         if !plan.service_sockets.is_empty() {
-            let found = services::find(&plan.service_sockets, &runtime, abstract_visible(&plan));
+            let found = services::find(
+                &plan.service_sockets,
+                &runtime,
+                &homes,
+                abstract_visible(&plan),
+            );
             let outcome = services::decide(&plan, &found, &options.lower.allow_degrade);
             if !outcome.gaps.is_empty() {
                 return Err(CageError::Lower(LowerError::Gaps(outcome.gaps)));
@@ -641,7 +646,7 @@ impl Cage {
         launch.release(command);
         match spawned {
             Ok(inner) => Ok(self.adopt(launch, crate::unix::Proc::Std(inner))),
-            Err(e) => Err(launch.abandon(e)),
+            Err(e) => Err(crate::unix::named(launch.abandon(e), command)),
         }
     }
 
@@ -1035,7 +1040,7 @@ impl Cage {
     /// with more than one thread (user namespaces refuse it: call `exec`
     /// before starting threads, or choose tier T2), the environment (see
     /// [`Cage::spawn`]) and a program that cannot be found. A failure after
-    /// that ([`SpawnError::Apply`], or [`SpawnError::Io`] from `execvp`)
+    /// that ([`SpawnError::Apply`], or [`SpawnError::Program`] from `execvp`)
     /// leaves the process partly confined: the caller should exit.
     ///
     /// For a command whose descendants start process groups of their own
@@ -1143,7 +1148,10 @@ impl Cage {
         }
         match self.prepare(command, args, session, None, None, None) {
             Ok((.., mounts, _, _, _installed)) => match self.audit.before_spawn(&args.grants) {
-                Ok(_) => mounts.decode(command.exec()),
+                Ok(_) => {
+                    let e = command.exec();
+                    crate::unix::named(mounts.decode(e), command)
+                }
                 Err(found) => SpawnError::HardLinks(found),
             },
             Err(e) => e,
@@ -1192,10 +1200,11 @@ impl Cage {
             .map_err(|_| SpawnError::Unsupported(Unsupported::EnvClear))?;
         let exec_session = matches!(session, sys::Session::Keep | sys::Session::Lead);
         let allowance = if self.plan.hygiene.exec.program_only() {
-            Some(crate::unix::program_allowance(command)?)
+            Some(crate::unix::program_allowance(command).map_err(|e| e.of(command))?)
         } else {
             if exec_session {
-                crate::unix::find_program(command).map_err(SpawnError::Io)?;
+                crate::unix::find_program(command)
+                    .map_err(|e| crate::unix::not_started(command, e))?;
             }
             None
         };
@@ -1347,6 +1356,7 @@ impl Cage {
         let found = services::find(
             &self.plan.service_sockets,
             &self.runtime,
+            &self.homes,
             abstract_visible(&self.plan),
         );
         let mut outcome = services::decide(&self.plan, &found, &self.allowed);

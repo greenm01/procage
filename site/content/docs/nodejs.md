@@ -16,12 +16,15 @@ npm install procage
 The package binds the Rust crate: the same presets, lowering and refusals. Prebuilt addons for macOS on Apple silicon and Linux x64 and arm64 (glibc 2.28+); Node.js 22.12 or later; TypeScript declarations included. Bun and Deno are untested.
 
 ```ts
-import { Policy, run } from "procage";
+import { Cage, Policy, run } from "procage";
 
 const policy = Policy.preset("agent_workspace", { workspace: "/abs/project" });
-const done = await run(policy, "npm test", { shell: true, timeout: 600_000 });
+const cage = new Cage(policy, { violations: true, acceptSpawnSnapshot: true });
+const done = await run(cage, "npm test", { shell: true, timeout: 600_000 });
 console.log(done.exitCode, done.stdout, done.violations);
 ```
+
+`acceptSpawnSnapshot` matters on Linux only: the protected files of a writable workspace are the ones there when the run starts. A host on [tier T2](@/docs/linux.md) cannot protect them at all and says so; `relax: ["waive:trust-handoff"]` accepts that. `agent_readonly` needs neither.
 
 ## Policies and cages
 
@@ -46,6 +49,9 @@ An unknown option throws `TypeError`.
 | `policyInReceipt: true` | Puts the policy into each run's receipt, not only its digest |
 | `cgroup: dir` | Your cgroup v2 directory, for a [memory limit for the run](@/docs/linux.md#memory-limit-for-the-run) (Linux) |
 | `profileCache: dir` | Keeps compiled policies on disk, for programs that run one command and exit (macOS). [Who can write it decides what your runs may do](@/docs/macos.md#profile-cache) |
+| `walkLimit: n` | Entries of the writable trees a run may visit to find the files it must protect (1 000 000) |
+| `linkExempt: [path]` | Trees whose protected files may have another name, such as a clone's `.git/objects` ([audits](@/docs/audits.md)) |
+| `outputLimit: n` | Bytes of each stream `output()` and `run` keep (64 MiB); `truncated` says when there was more |
 | `decide: (flow) => …` | Asked about each flow the allowlist does not allow, once per host, port and run; `flow` is `{ host, port, protocol, run }`. Only `true`, or a promise of it, allows ([deciding each flow](@/docs/proxy.md#deciding-each-flow)) |
 | `decideTimeoutMs: n` | How long an answer may take (30 000); after it, the flow is denied |
 | `decideLocal: true` | Offers `decide` [loopback and private addresses](@/docs/proxy.md#deciding-local-addresses) too |
@@ -54,7 +60,7 @@ An unknown option throws `TypeError`.
 
 ## Runs
 
-`run(policyOrCage, command, options)` resolves to `{ command, exitCode, signal, stdout, stderr, violations, receipt }`. `command` is an array, or a string with `shell: true`. Options: `cwd`, `env` (the only variables set explicitly; `process.env` is never copied), `grants`, `input`, `timeout` (milliseconds; the run is ended and `TimeoutError` thrown), `signal` (an `AbortSignal`; aborting ends the run), `check` (`ExitError` on a non-zero exit), `encoding` (`"utf8"` or `"buffer"`).
+`run(policyOrCage, command, options)` resolves to `{ command, exitCode, signal, stdout, stderr, violations, receipt, truncated }`. The run ends with its command: a process left in the background is killed. `command` is an array, or a string with `shell: true`. Options: `cwd`, `env` (the only variables set explicitly; `process.env` is never copied), `grants`, `input`, `timeout` (milliseconds; the run is ended and `TimeoutError` thrown), `signal` (an `AbortSignal`; aborting ends the run), `check` (`ExitError` on a non-zero exit), `encoding` (`"utf8"` or `"buffer"`).
 
 `cage.spawn(command, options)` resolves to a `Run`: `pid`, `wait()`, `output({ input, timeout })`, `kill()`, `violations()` (see [violations](@/docs/violations.md)), `receipt()` (see [receipts](@/docs/receipts.md)), the streams below, and `Symbol.dispose`/`Symbol.asyncDispose`, so `await using run = await cage.spawn(…)` ends the run at the end of the block (the syntax needs Node 24).
 

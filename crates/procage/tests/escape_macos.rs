@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 use procage::macos::testing;
 use procage::policy::seatbelt::{self, Effect, Filter, Operation};
 use procage::policy::{
-    AbsPath, Access, Base, EnvPolicy, Exec, FsRule, FsTarget, Grant, GrantName, HardDenyClass,
-    Lifetime, Network, Policy, Port, Ports, Signals, Tty,
+    AbsPath, Access, Base, Construct, EnvPolicy, Exec, FsRule, FsTarget, Grant, GrantName,
+    HardDenyClass, Lifetime, LowerError, Network, Policy, Port, Ports, Signals, Tty,
 };
 use procage::{Cage, CageError, CageOptions, Child, SpawnArgs, SpawnError};
 
@@ -1319,6 +1319,7 @@ fn r09_other_ports_and_daemon_sockets_are_unreachable() {
     let mut p = policy();
     p.fs.push(rule(Access::Read, &d));
     p.net = Network::Loopback(Ports::List([Port::new(a).unwrap()].into()));
+    p.accept.insert(Construct::NetLoopback);
     assert_eq!(in_child(&attempt, &p), format!("ok {EPERM} {EPERM}"));
     p.net = Network::None;
     assert_eq!(in_child(&attempt, &p), format!("{EPERM} {EPERM} {EPERM}"));
@@ -2266,4 +2267,53 @@ fn r38_never_on_macos_lets_the_program_execute_itself_only() {
     let out = finish(cage.spawn(&mut c).unwrap(), Duration::from_secs(20));
     let out = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out, "again\necho-refused\n", "{out}");
+}
+
+// ---- R-43 Leftovers that harm the caller ----
+
+/// Whatever a run leaves in its private temporary directory is removed when
+/// it ends: nested, and closed by its mode.
+#[test]
+fn r43_what_a_run_leaves_behind_is_removed() {
+    let mut p = policy();
+    p.process.fork = true;
+    p.grants.push(Grant {
+        name: GrantName::new("tmpdir").unwrap(),
+        access: Access::Write,
+    });
+    p.accept.insert(Construct::GrantTmpdir);
+    let script = "cd \"$TMPDIR\" && ls -la >/dev/null && i=0; while [ $i -lt 300 ]; do mkdir d && cd -P d || exit 9; \
+                  i=$((i+1)); done; mkdir shut && : > shut/f && chmod 0 shut";
+    let mut child = Cage::new(&p)
+        .unwrap()
+        .spawn(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .current_dir("/"),
+        )
+        .unwrap();
+    let dir = child.tmpdir().unwrap().to_path_buf();
+    assert!(child.wait().unwrap().success());
+    drop(child);
+    assert!(!dir.exists());
+}
+
+// ---- R-44 A listener beyond loopback ----
+
+/// Seatbelt cannot keep a listener off the machine's other addresses, so
+/// loopback is refused until the caller accepts that.
+#[test]
+fn r44_a_listener_beyond_loopback_needs_consent() {
+    let mut p = policy();
+    p.net = Network::Loopback(Ports::Any);
+    let CageError::Lower(LowerError::Gaps(gaps)) = Cage::new(&p).unwrap_err() else {
+        panic!("not a gap")
+    };
+    assert_eq!(gaps[0].construct, Construct::NetLoopback);
+    assert!(gaps[0].to_string().contains("other machines"));
+    p.accept.insert(Construct::NetLoopback);
+    use procage::macos::CageExt;
+    let cage = Cage::new(&p).unwrap();
+    let accepted = cage.plan().degradations.iter().map(|d| d.construct);
+    assert_eq!(accepted.collect::<Vec<_>>(), [Construct::NetLoopback]);
 }

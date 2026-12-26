@@ -14,6 +14,7 @@
 //! caller's `$HOME`, or homes added through the cage options) are checked
 //! here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use procage_policy::linux::{ClassPaths, may_overlap};
@@ -329,6 +330,12 @@ pub(crate) fn t1_covers(
     let fixed: Vec<PathBuf> = out.iter().map(|(p, _)| p.clone()).collect();
     out.extend(anchors(&fixed, writable));
     if !names.is_empty() || pin_git {
+        // By their first component: one lookup for each entry of the walk.
+        let mut firsts: Names<'_> = HashMap::new();
+        for &(name, cover) in &names {
+            let first = name.split('/').next().unwrap_or(name);
+            firsts.entry(first).or_default().push((name, cover));
+        }
         let mut visited = 0usize;
         for root in writable {
             let mut place = Place::Tree;
@@ -338,7 +345,7 @@ pub(crate) fn t1_covers(
                 out.extend(control.map(|path| (path, Cover::ReadOnly)));
             }
             if root.is_dir() {
-                walk(root, place, &names, pin_git, limit, &mut visited, &mut out)?;
+                walk(root, place, &firsts, pin_git, limit, &mut visited, &mut out)?;
             }
         }
     }
@@ -393,10 +400,13 @@ fn git_place(root: &Path) -> (Place, Option<PathBuf>) {
     (place, None)
 }
 
+/// Class names at any depth, by their first component.
+type Names<'a> = HashMap<&'a str, Vec<(&'a str, Cover)>>;
+
 fn walk(
     root: &Path,
     place: Place,
-    names: &[(&str, Cover)],
+    names: &Names<'_>,
     pin_git: bool,
     limit: usize,
     visited: &mut usize,
@@ -430,30 +440,31 @@ fn walk(
             let name = entry.file_name();
             // A name that is not UTF-8 is no class's, but is entered.
             let name = name.to_str().unwrap_or("");
-            let path = entry.path();
-            for &(n, cover) in names {
-                let first = n.split('/').next().unwrap_or(n);
-                if first == name {
-                    let candidate = dir.join(n);
-                    let found = out.len();
-                    cover_found(candidate, cover, out)?;
-                    // `.cargo` in `.cargo/config.toml`: the rest of the name
-                    // is only as fixed as its first directories.
-                    if found < out.len() && !n.starts_with(".git/") {
-                        let mut at = dir.clone();
-                        let mut parts = n.split('/').peekable();
-                        while let Some(part) = parts.next()
-                            && parts.peek().is_some()
-                        {
-                            at.push(part);
-                            out.push((at.clone(), Cover::Pin));
-                        }
+            for &(n, cover) in names.get(name).into_iter().flatten() {
+                let candidate = dir.join(n);
+                let found = out.len();
+                cover_found(candidate, cover, out)?;
+                // `.cargo` in `.cargo/config.toml`: the rest of the name
+                // is only as fixed as its first directories.
+                if found < out.len() && !n.starts_with(".git/") {
+                    let mut at = dir.clone();
+                    let mut parts = n.split('/').peekable();
+                    while let Some(part) = parts.next()
+                        && parts.peek().is_some()
+                    {
+                        at.push(part);
+                        out.push((at.clone(), Cover::Pin));
                     }
                 }
             }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            // Most entries are files no class names.
+            if !kind.is_dir() && place == Place::Tree && name != ".git" {
+                continue;
+            }
+            let path = entry.path();
             let next = if !pin_git {
                 Some(Place::Tree)
             } else {

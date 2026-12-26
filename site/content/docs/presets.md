@@ -35,6 +35,8 @@ Every preset also has:
 - a `PresetTag` with its name, for receipts;
 - the default [`Lifetime::Run`](@/docs/lifetime-and-hygiene.md#lifetime): the processes a forking preset's child starts end with the run.
 
+On macOS `build` also accepts the approximation `net-loopback`: a test server it starts may listen on every address of the Mac, so other machines may reach it while it runs. To rule that out, set `net` to `Network::None`, or remove `net-loopback` from the policy's `accept` and the cage is refused.
+
 ## On Linux
 
 - `build` gets TCP on loopback through the run's [seccomp supervisor](@/docs/linux.md#loopback-and-proxy-only-networking) on both tiers; UDP sockets are refused. Where the supervisor cannot take the child's sockets (Docker's default seccomp profile without `CAP_SYS_PTRACE`) it is a capability gap; [`Cage::fit`](@/docs/fitting.md) with `Relax::no_loopback()` then runs it with no network at all. Its Unix sockets need Landlock ABI 9 on T2.

@@ -1,11 +1,13 @@
-//! The command's only `unsafe` code (constitution IV, 2.5.0): catching
+//! The command's only `unsafe` code: catching
 //! `SIGINT`, `SIGTERM` and `SIGHUP` in its own process, and sending a signal
 //! to a run's process group. Nothing here runs between `fork` and `exec` on
 //! purpose: the library spawns the child. A caught signal's handler is reset
 //! to the default by `exec`, and no signal is blocked, so the caged command
 //! starts with the dispositions and mask it would have without procage
-//! (blocking them instead would leak the mask into the command: tried and
-//! measured, research R4).
+//! (blocking them instead would leak the mask into the command). A signal
+//! procage was started with ignored (`nohup`) stays ignored here and is not
+//! passed on; the command, in a session of its own, never gets the
+//! terminal's.
 #![allow(unsafe_code)]
 
 use std::io::{self, Read};
@@ -41,6 +43,9 @@ pub fn catch(tx: Sender<i32>) -> io::Result<()> {
     // The write end stays open for the life of the process.
     std::mem::forget(writer);
     for sig in FORWARDED {
+        if ignored(sig) {
+            continue;
+        }
         // SAFETY: a zeroed `sigaction` is a valid value; the handler is an
         // `extern "C"` function that only calls `write`; `sigemptyset`
         // initialises the mask; a null old-action pointer is allowed.
@@ -66,6 +71,16 @@ pub fn catch(tx: Sender<i32>) -> io::Result<()> {
             }
         })
         .map(drop)
+}
+
+/// Whether this process ignores `sig` (as `nohup` starts it).
+fn ignored(sig: i32) -> bool {
+    // SAFETY: a zeroed `sigaction` is a valid value for the call to fill in;
+    // a null new-action pointer changes nothing.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// Sends `sig` to the process group `pid` leads (the library starts every

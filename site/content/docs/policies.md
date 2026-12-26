@@ -68,7 +68,7 @@ The order of rules never changes the result. procage resolves each `AbsPath` to 
 | `Network` | macOS | Linux |
 |---|---|---|
 | `None` (default) | exact | exact: `socket` is refused for every family (`socketpair` still works); tier T1 also gets an empty network namespace |
-| `Loopback(Ports)` | exact | exact, TCP only (UDP refused), through the run's [seccomp supervisor](@/docs/linux.md#loopback-and-proxy-only-networking) |
+| `Loopback(Ports)` | approximated: a listener may bind every address of the machine, so other machines may reach it at the ports (accept it with `net-loopback`) | exact, TCP only (UDP refused), through the run's [seccomp supervisor](@/docs/linux.md#loopback-and-proxy-only-networking) |
 | `Proxy(Allowlist)` | exact: outbound only to the run's own [proxy](@/docs/proxy.md) | T1: exact (a network namespace); T2: exact, through the run's seccomp supervisor |
 | `Ip` | exact: IP addresses, and the system resolver's socket | exact: `socket` only for IPv4 and IPv6 |
 | `All` | exact | exact |

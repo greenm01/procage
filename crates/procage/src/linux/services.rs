@@ -140,6 +140,7 @@ fn abstract_names(listing: &str) -> Vec<String> {
 pub(crate) fn find(
     sockets: &[SocketPaths],
     runtime: &[PathBuf],
+    homes: &[PathBuf],
     abstract_visible: bool,
 ) -> Vec<Finding> {
     let listing = abstract_visible.then(|| std::fs::read_to_string("/proc/net/unix"));
@@ -152,7 +153,12 @@ pub(crate) fn find(
         let files = class.system.iter().map(to_path).chain(
             runtime
                 .iter()
-                .flat_map(|dir| class.runtime.iter().map(move |rel| dir.join(rel))),
+                .flat_map(|dir| class.runtime.iter().map(move |rel| dir.join(rel)))
+                .chain(
+                    homes
+                        .iter()
+                        .flat_map(|dir| class.home.iter().map(move |rel| dir.join(rel))),
+                ),
         );
         for name in files {
             for p in existing(&name) {
@@ -339,7 +345,7 @@ mod tests {
         .unwrap();
         sockets.system =
             vec![AbsPath::new(real.join("system_bus_socket").to_str().unwrap()).unwrap()];
-        let found = find(&[sockets], &[], false);
+        let found = find(&[sockets], &[], &[], false);
         assert!(
             found
                 .iter()
@@ -444,7 +450,7 @@ mod tests {
         )
         .unwrap()];
         let real = std::fs::canonicalize(&dir).unwrap();
-        let found = find(&sockets, std::slice::from_ref(&real), false);
+        let found = find(&sockets, std::slice::from_ref(&real), &[], false);
         let paths: Vec<&Found> = found.iter().map(|f| &f.found).collect();
         assert!(paths.contains(&&Found::Path(real.join("bus"))), "{found:?}");
         assert!(

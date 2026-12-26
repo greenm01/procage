@@ -722,6 +722,8 @@ pub struct SocketPaths {
     pub runtime: Vec<String>,
     /// Directories relative to each runtime directory that the class owns.
     pub runtime_dirs: Vec<String>,
+    /// Socket paths relative to each home.
+    pub home: Vec<String>,
     /// Prefixes of abstract socket names (without the leading NUL).
     pub abstract_prefixes: Vec<String>,
 }

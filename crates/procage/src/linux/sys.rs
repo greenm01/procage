@@ -257,10 +257,11 @@ pub(crate) fn identity(path: &CStr) -> Result<Identity, i32> {
     })
 }
 
-/// The real uid and gid.
+/// The effective uid and gid: whose files a spawn makes, and the ones a new
+/// user namespace may map.
 pub(crate) fn ids() -> (u32, u32) {
     // SAFETY: no arguments, cannot fail.
-    unsafe { (libc::getuid(), libc::getgid()) }
+    unsafe { (libc::geteuid(), libc::getegid()) }
 }
 
 /// How many threads the calling process has (entries of `/proc/self/task`;
@@ -2285,13 +2286,21 @@ pub(crate) fn probe_userns(flags: c_int) -> Result<(), i32> {
         }
     }
     drop(write);
+    told(&read, pid)
+}
+
+/// The errno a probe's throwaway child `pid` wrote to `read` (0: it
+/// succeeded), and reaps it. A signal of the caller's program interrupts
+/// neither.
+fn told(read: &OwnedFd, pid: libc::pid_t) -> Result<(), i32> {
     let mut code: i32 = libc::EIO;
-    // SAFETY: read into a 4-byte integer on our stack; then reap the child.
-    unsafe {
-        libc::read(read.as_raw_fd(), (&raw mut code).cast(), 4);
-        let mut status = 0;
-        libc::waitpid(pid, &raw mut status, 0);
-    }
+    // SAFETY: read into a 4-byte integer on our stack.
+    while unsafe { libc::read(read.as_raw_fd(), (&raw mut code).cast(), 4) } < 0
+        && errno() == libc::EINTR
+    {}
+    let mut status = 0;
+    // SAFETY: waits for our own child, with a status on our stack.
+    while unsafe { libc::waitpid(pid, &raw mut status, 0) } < 0 && errno() == libc::EINTR {}
     if code == 0 { Ok(()) } else { Err(code) }
 }
 
@@ -3573,14 +3582,7 @@ pub(crate) fn probe_listener() -> Result<(), i32> {
         }
     }
     drop(write);
-    let mut code: i32 = libc::EIO;
-    // SAFETY: read into a 4-byte integer on our stack; then reap the child.
-    unsafe {
-        libc::read(read.as_raw_fd(), (&raw mut code).cast(), 4);
-        let mut status = 0;
-        libc::waitpid(pid, &raw mut status, 0);
-    }
-    if code == 0 { Ok(()) } else { Err(code) }
+    told(&read, pid)
 }
 
 // ------------------------------------------------------------------ network

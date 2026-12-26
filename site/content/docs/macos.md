@@ -82,6 +82,8 @@ A stored profile is used only for the same policy, macOS build (and system libra
 ## Limits
 
 - **Process introspection.** The `process-access` class denies reading other processes' arguments and environment (`kern.procargs*`), their information, task ports and signals; the run's own processes stay readable. `ps` (setuid) and `pgrep` (needs `sysmond`) fail in any cage.
+- **Loopback is this machine, not the loopback interface.** Seatbelt's `localhost` is every address of the Mac, and it asks nothing when a connection is accepted: under `Network::Loopback` a server the command starts on `0.0.0.0` can be reached by other machines at the allowed ports. It is the approximation `net-loopback`, refused until you accept it; `Network::Proxy` lets nothing listen.
+- **Long names in denials.** The kernel cuts a denial line at about 1,000 bytes. A denial on a longer path loses the marker that says which run it belongs to, so it is not reported; the denial itself holds.
 - A new macOS release can add probes that show up as violation records. CI runs weekly on the newest runner images.
 - Apple may change or remove the private libsandbox interface in any release. procage reports a missing symbol, a profile the kernel does not enforce or a failed query as `Unsupported`, naming the macOS build.
 

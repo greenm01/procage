@@ -5,11 +5,13 @@
 use std::io;
 use std::path::Path;
 use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
+use crate::handle::{DRAIN, Kept, Reader};
 use crate::unix::Proc;
 use crate::{
     Audit, Cage, Child, Output, Receipt, SpawnArgs, SpawnError, Violation, ViolationStream,
@@ -54,7 +56,7 @@ impl Cage {
             Ok(inner) => Ok(AsyncChild(
                 self.adopt(launch, Proc::Tokio(std::panic::AssertUnwindSafe(inner))),
             )),
-            Err(e) => Err(launch.abandon(e)),
+            Err(e) => Err(crate::unix::named(launch.abandon(e), command.as_std())),
         }
     }
 }
@@ -141,8 +143,14 @@ impl AsyncChild {
     async fn collect(mut self, limit: Option<Duration>) -> io::Result<Output> {
         drop(self.take_stdin());
         let cap = self.0.output_limit();
-        let out = tokio::spawn(read(self.take_stdout(), cap));
-        let err = tokio::spawn(read(self.take_stderr(), cap));
+        let out = self.take_stdout().map(|s| Reading::start(s, cap));
+        // Unread, a full terminal would block the program for good. Its
+        // reads block, so a thread of their own does them.
+        let terminal = match out {
+            None => self.take_pty().map(|t| Reader::start(t, cap)),
+            Some(_) => None,
+        };
+        let err = self.take_stderr().map(|s| Reading::start(s, cap));
         let timed_out = match limit {
             Some(limit) => self.wait_timeout(limit).await?.is_none(),
             None => {
@@ -150,10 +158,19 @@ impl AsyncChild {
                 false
             }
         };
-        // Ends the run, so no process of it holds a pipe open.
-        self.kill().await?;
-        let (stdout, cut_out) = finish(out).await;
-        let (stderr, cut_err) = finish(err).await;
+        // Ends the run, so no process of it holds a pipe open while the
+        // readers drain; as for `Child`, the receipt says when that failed.
+        let ended = self.kill().await;
+        if timed_out {
+            ended?;
+        }
+        let (stdout, cut_out) = match terminal {
+            Some(_) => tokio::task::spawn_blocking(move || Reader::finish(terminal))
+                .await
+                .map_err(io::Error::other)??,
+            None => Reading::finish(out).await?,
+        };
+        let (stderr, cut_err) = Reading::finish(err).await?;
         let receipt = self
             .receipt()
             .ok_or_else(|| io::Error::other("the run has no receipt after its child exited"))?;
@@ -249,37 +266,45 @@ impl AsyncChild {
     }
 }
 
-/// Reads `stream` to its end, keeping at most `cap` bytes; `true` when more
-/// came.
-async fn read(stream: Option<impl tokio::io::AsyncRead + Unpin>, cap: usize) -> (Vec<u8>, bool) {
-    let Some(mut stream) = stream else {
-        return (Vec::new(), false);
-    };
-    let mut kept = Vec::new();
-    let mut cut = false;
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        match stream.read(&mut buf).await {
-            Ok(0) | Err(_) => return (kept, cut),
-            Ok(n) => {
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-                cut |= n > room;
-            }
-        }
-    }
+/// A task reading one stream, with the bounds of [`Child::output`].
+struct Reading {
+    kept: Arc<Mutex<Kept>>,
+    task: tokio::task::JoinHandle<io::Result<()>>,
 }
 
-/// What a reader task read; cut short when the stream was still open two
-/// seconds after the run ended.
-async fn finish(task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
-    let abort = task.abort_handle();
-    match tokio::time::timeout(Duration::from_secs(2), task).await {
-        Ok(Ok(read)) => read,
-        Ok(Err(_)) => (Vec::new(), true),
-        Err(_) => {
-            abort.abort();
-            (Vec::new(), true)
-        }
+impl Reading {
+    fn start(mut stream: impl tokio::io::AsyncRead + Unpin + Send + 'static, cap: usize) -> Self {
+        let kept = Arc::new(Mutex::new(Kept::default()));
+        let shared = kept.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match stream.read(&mut buf).await? {
+                    0 => return Ok(()),
+                    n => Kept::add(&shared, &buf[..n], cap),
+                }
+            }
+        });
+        Reading { kept, task }
+    }
+
+    /// What was read; cut short when the stream was still open [`DRAIN`]
+    /// after the run ended.
+    async fn finish(reading: Option<Reading>) -> io::Result<(Vec<u8>, bool)> {
+        let Some(Reading { kept, task }) = reading else {
+            return Ok((Vec::new(), false));
+        };
+        let abort = task.abort_handle();
+        let open = match tokio::time::timeout(DRAIN, task).await {
+            Ok(read) => {
+                read.map_err(io::Error::other)??;
+                false
+            }
+            Err(_) => {
+                abort.abort();
+                true
+            }
+        };
+        Ok(Kept::take(&kept, open))
     }
 }

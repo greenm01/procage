@@ -410,3 +410,27 @@ fn concurrent_runs_from_a_busy_parent_get_only_their_own_terminal() {
         c.join().unwrap();
     }
 }
+
+/// Collecting a run whose standard streams are its terminal reads the
+/// terminal: more than it buffers, so an unread one would block the program.
+#[test]
+fn output_collects_what_the_program_writes_to_its_terminal() {
+    let script = "i=0; while [ $i -lt 3000 ]; do echo 0123456789012345678901234567890123456789; \
+                  i=$((i+1)); done; echo end";
+    for (name, cage) in cages(&interactive()) {
+        let out = cage
+            .output(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .current_dir("/"),
+            )
+            .unwrap();
+        assert!(out.success(), "{name}: {:?}", out.status);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let odd: Vec<_> = text.lines().filter(|l| !l.starts_with("0123")).collect();
+        assert_eq!(odd, ["end"], "{name}");
+        assert_eq!(text.lines().count(), 3001, "{name}");
+        assert!(text.trim_end().ends_with("end"), "{name}");
+        assert!(out.stderr.is_empty() && !out.truncated, "{name}");
+    }
+}

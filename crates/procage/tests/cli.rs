@@ -279,7 +279,7 @@ fn check_is_fast_for_every_preset() {
             "{name}: {}",
             text(&out.stderr)
         );
-        // SC-006: under 100 ms (generous for a debug build on a loaded lane).
+        // Under 100 ms (generous for a debug build on a loaded lane).
         assert!(took < Duration::from_millis(1000), "{name}: {took:?}");
     }
 }
@@ -449,7 +449,7 @@ fn presets_are_listed_and_printed() {
     assert!(text(&out.stderr).contains("agent_readonly"));
 }
 
-/// SR-006: nothing but the arguments changes a policy.
+/// Nothing but the arguments changes a policy.
 #[test]
 fn no_file_or_variable_changes_the_effective_policy() {
     let s = Scratch::new("ambient");
@@ -491,7 +491,7 @@ fn no_file_or_variable_changes_the_effective_policy() {
     assert_eq!(dry(false), dry(true));
 }
 
-/// SR-013: no library or binding code starts or looks for the command.
+/// No library or binding code starts or looks for the command.
 #[test]
 fn the_library_never_starts_the_command() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

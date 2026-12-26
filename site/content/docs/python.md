@@ -20,10 +20,12 @@ import procage
 
 ws = "/abs/project"
 policy = procage.Policy.preset("agent_workspace", workspace=ws)
-cage = procage.Cage(policy, violations=True)
+cage = procage.Cage(policy, violations=True, accept_spawn_snapshot=True)
 done = procage.run(cage, "make test", shell=True, text=True, timeout=600)
 print(done.returncode, done.stdout, done.violations)
 ```
+
+`accept_spawn_snapshot=True` matters on Linux only: the protected files of a writable workspace are the ones there when the run starts. A host on [tier T2](@/docs/linux.md) cannot protect them at all and says so; `relax=["waive:trust-handoff"]` accepts that. `agent_readonly` needs neither.
 
 `procage.run` reads like `subprocess.run`: `text=`, `check=` (raises `subprocess.CalledProcessError`), `shell=` (`/bin/sh -c`), `input=`, `timeout=`; every path may be a `pathlib.Path`, and the package ships type information.
 
@@ -50,11 +52,14 @@ Custom policies are written as JSON documents, not built in Python.
 | `policy_in_receipt=True` | Puts the policy into each run's receipt, not only its digest |
 | `cgroup=dir` | Your cgroup v2 directory, for a [memory limit for the run](@/docs/linux.md#memory-limit-for-the-run) (Linux) |
 | `profile_cache=dir` | Keeps compiled policies on disk, for programs that run one command and exit (macOS). [Who can write it decides what your runs may do](@/docs/macos.md#profile-cache) |
+| `walk_limit=n` | Entries of the writable trees a run may visit to find the files it must protect (1,000,000) |
+| `link_exempt=[path]` | Trees whose protected files may have another name, such as a clone's `.git/objects` ([audits](@/docs/audits.md)) |
+| `output_limit=n` | Bytes of each stream `communicate` and `run` keep (64 MiB); `truncated` says when there was more |
 | `decide=fn` | `fn(flow)` is asked about each flow the allowlist does not allow, once per host, port and run; `flow` is a `procage.Flow` (`host`, `port`, `protocol`, `run`). Only `True` allows ([deciding each flow](@/docs/proxy.md#deciding-each-flow)) |
 | `decide_timeout=30.0` | Seconds an answer may take; after it, the flow is denied |
 | `decide_local=True` | Offers `decide` [loopback and private addresses](@/docs/proxy.md#deciding-local-addresses) too |
 
-`fn` runs on a thread of its own with the GIL held; `procage.run(policy, ..., decide=fn)` passes it to the cage it makes.
+A plain `fn` runs on a thread of its own with the GIL held; an `async def` runs on the event loop the cage was made on, so start such runs with `run_async`. `procage.run(policy, ..., decide=fn)` passes it to the cage it makes.
 
 `cage.explain(op, path, grants=None)` says why a child may or may not `read`, `write` or `exec` `path` as the file is now: `{"decision", "by", "caveat", "remedy"}`, the deciding rule and, for a denial, the narrowest change. Show it to the user; never relay it into the cage.
 
@@ -69,7 +74,7 @@ Custom policies are written as JSON documents, not built in Python.
 - `pty`: with `with_new_pty()`, a file object on the terminal's controller (`fileno()`, `device`, `resize(rows, cols)`; reading at the end returns `b""`). Such a run has no pipes, and `procage.run` refuses its cage;
 - `receipt()`: the run's [receipt](@/docs/receipts.md) as a dict once the child has exited.
 
-`procage.run(policy_or_cage, args, input=None, timeout=None, text=False, check=False, shell=False, **spawn)` runs to the end and returns `Completed(returncode, stdout, stderr, violations, receipt)`; on a timeout it ends the run and raises `TimeoutError`.
+`procage.run(policy_or_cage, args, input=None, timeout=None, text=False, check=False, shell=False, **spawn)` runs to the end and returns `Completed(returncode, stdout, stderr, violations, receipt, truncated)`. The run ends with its command: a process left in the background is killed. On a timeout it ends the run and raises `TimeoutExpired`, a `TimeoutError` whose `result` holds the output until then.
 
 Only the variables in `env` are set explicitly; the policy's environment rules decide which of the calling process's variables reach the child, and `os.environ` is never copied. Spawning, waiting and reading release the interpreter lock, and no Python code runs in the child: the child sequence is procage's own system calls.
 

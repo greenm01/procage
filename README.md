@@ -38,9 +38,10 @@ Reaching crates.io, and nothing else:
 ```rust
 use procage::policy::{Allowlist, Network};
 
-let mut policy = presets::agent_workspace(&workspace);
+let mut policy = presets::agent_readonly(&workspace);
 policy.net = Network::Proxy(Allowlist::new(["crates.io", "*.crates.io"])?);
-let out = Cage::new(&policy)?.output(std::process::Command::new("cargo").arg("fetch"))?;
+let mut curl = std::process::Command::new("curl");
+let out = Cage::new(&policy)?.output(curl.args(["-sSI", "https://index.crates.io/config.json"]))?;
 ```
 
 From Python (`pip install procage`; macOS arm64 and Linux, CPython 3.11+ and free-threaded 3.15t+):

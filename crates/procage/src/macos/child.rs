@@ -49,6 +49,8 @@ pub struct Child {
     receipt: crate::receipt::RunFacts,
     /// The caller ended the run while it was running.
     killed: bool,
+    /// No process of the run is left: its ids may be another's.
+    over: bool,
     /// The run's audits.
     audit: crate::audit::RunAudit,
     /// The run's proxy; dropped when the run ends.
@@ -82,6 +84,7 @@ impl Child {
             ended: None,
             receipt,
             killed: false,
+            over: false,
             audit,
             #[cfg(feature = "proxy")]
             proxy: None,
@@ -200,6 +203,9 @@ impl Child {
     pub(crate) fn signal(&mut self) -> io::Result<()> {
         let pid =
             libc::pid_t::try_from(self.pid).map_err(|_| io::Error::other("pid out of range"))?;
+        if self.over {
+            return Ok(());
+        }
         let running = self.inner_mut().running()?;
         if running {
             self.killed = true;
@@ -252,6 +258,7 @@ impl Child {
         if let Some(lease) = self.lease.take() {
             lease.end(reaped && delivered, reaped && proxy_clean);
         }
+        self.over = waited.is_ok();
         waited
     }
 
@@ -379,7 +386,7 @@ impl Drop for Child {
             }
         }
         if let Some(dir) = self.tmpdir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+            crate::unix::remove_tmpdir(dir);
         }
     }
 }

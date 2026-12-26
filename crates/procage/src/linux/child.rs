@@ -690,7 +690,7 @@ impl Drop for Child {
             }
         }
         if let Some(dir) = self.tmpdir.take() {
-            let _ = std::fs::remove_dir_all(dir);
+            crate::unix::remove_tmpdir(dir);
         }
     }
 }

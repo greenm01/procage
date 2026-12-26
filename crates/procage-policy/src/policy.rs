@@ -131,7 +131,9 @@ pub enum Network {
     /// tiers) TCP only, through the run's seccomp supervisor: connect to
     /// `127.0.0.0/8` and `::1` at the ports, bind there at unprivileged
     /// ports (port 0 with [`Ports::Any`]), listen only there; UDP sockets
-    /// are refused.
+    /// are refused. On macOS an approximation: a listener may bind every
+    /// address of the machine, and Seatbelt does not say who connects, so
+    /// other machines may reach it at the ports.
     Loopback(Ports),
     /// Connect only to the run's own proxy, which reaches the hosts the
     /// allowlist names and nothing else. Each run gets the proxy on

@@ -614,7 +614,12 @@ pub(crate) fn emit(policy: &Policy, options: &LowerOptions) -> Result<Emitted, L
             ledger.outcome(Construct::NetNone, Outcome::Exact, None, "");
         }
         Network::Loopback(ports) => {
-            ledger.outcome(Construct::NetLoopback, Outcome::Exact, None, "");
+            ledger.outcome(
+                Construct::NetLoopback,
+                Outcome::Approximated,
+                None,
+                super::LOOPBACK_MACOS_NOTE,
+            );
             let addrs = loopback(ports);
             allow.push(net(Rule::new(
                 Effect::Allow,

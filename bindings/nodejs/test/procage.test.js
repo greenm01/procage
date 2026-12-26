@@ -342,6 +342,55 @@ describe("lifetime", () => {
     assert.ok(await becomes(4181, false));
   });
 
+  it("a timeout keeps the output, a process left behind does not hold it", async () => {
+    const late = await run(c, "echo first; exec sleep 300", { shell: true, timeout: 1500 }).catch((e) => e);
+    assert.ok(late instanceof TimeoutError);
+    assert.equal(late.result.stdout, "first\n");
+    assert.ok(late.result.receipt);
+    const start = Date.now();
+    assert.equal((await run(c, "sleep 300 & echo done", { shell: true })).stdout, "done\n");
+    assert.ok(Date.now() - start < 20_000);
+  });
+
+  it("odd timeouts, limits and names are taken or refused", async () => {
+    assert.equal((await run(c, ["/bin/echo", "x"], { timeout: Infinity })).truncated, false);
+    await assert.rejects(run(c, ["/bin/echo", "x"], { timeout: NaN }), TypeError);
+    const small = cage(preset(ws), { outputLimit: 5, walkLimit: 500_000, linkExempt: [join(ws, "store")] });
+    const cut = await run(small, ["/bin/echo", "0123456789"]);
+    assert.deepEqual([cut.stdout, cut.truncated], ["01234", true]);
+    assert.throws(() => cage(preset(ws), { walkLimit: -1 }), RangeError);
+    assert.throws(() => Policy.preset("agent", { workspace: ws }), /agent_workspace/);
+  });
+
+  it("destroying a blocked stdin does not block the event loop", async () => {
+    const r = await c.spawn(["/bin/sleep", "300"], { stdin: true });
+    r.stdin.on("error", () => {});
+    r.stdin.write(Buffer.alloc(4 << 20)); // more than a pipe holds
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const start = Date.now();
+    r.stdin.destroy();
+    assert.ok(Date.now() - start < 1000);
+    r.close();
+  });
+
+  it("a run nobody holds ends when it is collected", () => {
+    const script = `
+      import { Cage, Policy } from "procage";
+      const linux = ${MACOS} ? {} : { acceptSpawnSnapshot: true, relax: ["waive:trust-handoff"] };
+      const c = new Cage(Policy.preset("agent_workspace", { workspace: ${JSON.stringify(ws)} }), linux);
+      const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      const pid = await (async () => (await c.spawn(["/bin/sleep", "300"])).pid)();
+      if (!alive(pid)) process.exit(2);
+      for (let i = 0; i < 100 && alive(pid); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        gc();
+      }
+      process.exit(alive(pid) ? 3 : 0);
+    `;
+    const out = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+  });
+
   it("aborting ends the run", async () => {
     const ac = new AbortController();
     const done = run(c, "exec sleep 4182", { shell: true, signal: ac.signal });
@@ -434,7 +483,7 @@ describe("records", () => {
   });
 });
 
-// ---- Parity with the Rust API (spec 057) ----
+// ---- Parity with the Rust API ----
 
 /** `macos`, or the Linux tier the lane names; a lane that names none fails. */
 function tier() {

@@ -1,6 +1,8 @@
 //! Spawn preparation shared by the macOS and Linux backends: the
 //! environment, the private temporary directory and resource limits.
 
+mod sys;
+
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -143,15 +145,8 @@ pub(crate) fn find_program(command: &Command) -> io::Result<PathBuf> {
     let executable = |p: &std::path::Path| {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     };
-    let not_found = |searched: &str| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "program {} not found{searched}",
-                std::path::Path::new(program).display()
-            ),
-        )
-    };
+    let not_found =
+        |searched: &str| io::Error::new(io::ErrorKind::NotFound, format!("not found{searched}"));
     if program.as_bytes().contains(&b'/') {
         let path = match command.get_current_dir() {
             Some(dir) => dir.join(program),
@@ -178,6 +173,41 @@ pub(crate) fn find_program(command: &Command) -> io::Result<PathBuf> {
         .map(|dir| dir.join(program))
         .find(|p| executable(p))
         .ok_or_else(|| not_found(&searched))
+}
+
+/// The error of a spawn that did not start `command`'s program: the
+/// directory it was to start in when that is why, else the program.
+pub(crate) fn not_started(command: &Command, error: io::Error) -> crate::SpawnError {
+    if let Some(dir) = command.get_current_dir()
+        && let Err(error) = directory(dir)
+    {
+        return crate::SpawnError::Workdir {
+            path: dir.to_path_buf(),
+            error,
+        };
+    }
+    crate::SpawnError::Program {
+        program: command.get_program().into(),
+        error,
+    }
+}
+
+/// `error` of a failed fork and exec, naming the program of a plain I/O
+/// error (see [`not_started`]).
+pub(crate) fn named(error: crate::SpawnError, command: &Command) -> crate::SpawnError {
+    match error {
+        crate::SpawnError::Io(e) => not_started(command, e),
+        other => other,
+    }
+}
+
+/// Whether `dir` is a directory, else why it cannot be used as one.
+fn directory(dir: &std::path::Path) -> io::Result<()> {
+    if std::fs::metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+    }
 }
 
 /// The bytes read from the start of a program to find out what it is.
@@ -210,6 +240,19 @@ pub(crate) enum AllowanceError {
     /// Its ELF interpreter cannot be used.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Interpreter(PathBuf, String),
+}
+
+impl AllowanceError {
+    /// The spawn error for `command`.
+    pub(crate) fn of(self, command: &Command) -> crate::SpawnError {
+        match self {
+            AllowanceError::Io(e) => not_started(command, e),
+            AllowanceError::Script(program) => crate::SpawnError::Script { program },
+            AllowanceError::Interpreter(program, reason) => {
+                crate::SpawnError::Interpreter { program, reason }
+            }
+        }
+    }
 }
 
 /// The allowance for `command`'s program. Call it after the environment is
@@ -381,8 +424,27 @@ impl TmpdirGuard {
 impl Drop for TmpdirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
+            remove_tmpdir(dir);
         }
+    }
+}
+
+/// How long the end of a run waits for its temporary directory's removal.
+const REMOVE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Removes a run's private temporary directory, whatever the run left in it
+/// (see [`sys::remove_tree`]). A removal that takes longer than [`REMOVE`]
+/// goes on, on a thread of its own: ending a run never blocks without a
+/// bound.
+pub(crate) fn remove_tmpdir(dir: PathBuf) {
+    let deadline = std::time::Instant::now() + REMOVE;
+    match sys::remove_tree(&dir, Some(deadline)) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            let _ = std::thread::Builder::new()
+                .name("procage-remover".into())
+                .spawn(move || sys::remove_tree(&dir, None));
+        }
+        _ => {}
     }
 }
 
@@ -467,20 +529,12 @@ pub(crate) fn start_in(
     if command.get_current_dir().is_some() {
         return Ok(());
     }
-    match std::fs::metadata(dir) {
-        Ok(meta) if meta.is_dir() => {
-            command.current_dir(dir);
-            Ok(())
-        }
-        Ok(_) => Err(crate::SpawnError::Workdir {
-            path: dir.to_path_buf(),
-            error: io::Error::from_raw_os_error(libc::ENOTDIR),
-        }),
-        Err(error) => Err(crate::SpawnError::Workdir {
-            path: dir.to_path_buf(),
-            error,
-        }),
-    }
+    directory(dir).map_err(|error| crate::SpawnError::Workdir {
+        path: dir.to_path_buf(),
+        error,
+    })?;
+    command.current_dir(dir);
+    Ok(())
 }
 
 /// Without the `proxy` feature a `Network::Proxy` policy has no proxy.
@@ -516,7 +570,7 @@ mod tests {
         c.env("PATH", "/bin:/usr/bin");
         let err = find_program(&c).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert!(err.to_string().contains("procage-no-such-program"), "{err}");
+        assert!(err.to_string().contains("in PATH /bin:/usr/bin"), "{err}");
         assert!(find_program(&Command::new("/bin/sh")).is_ok());
         assert!(find_program(&Command::new("/etc/hosts")).is_err());
         let mut c = Command::new("./sh");

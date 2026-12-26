@@ -373,10 +373,10 @@ fn wait(child: &mut procage::Child, rx: &mpsc::Receiver<i32>, outcome: &mut Outc
 /// it cannot run, else 125.
 pub fn spawn_exit(error: &SpawnError) -> i32 {
     match error {
-        SpawnError::Io(e) => match e.kind() {
+        SpawnError::Program { error, .. } => match error.kind() {
             std::io::ErrorKind::NotFound => NOT_FOUND,
             std::io::ErrorKind::PermissionDenied => NOT_EXECUTABLE,
-            _ if e.raw_os_error() == Some(libc::ENOEXEC) => NOT_EXECUTABLE,
+            _ if error.raw_os_error() == Some(libc::ENOEXEC) => NOT_EXECUTABLE,
             _ => CANNOT_RUN,
         },
         _ => CANNOT_RUN,
@@ -384,16 +384,22 @@ pub fn spawn_exit(error: &SpawnError) -> i32 {
 }
 
 fn spawn_failure(error: &SpawnError, program: &OsString) -> Failure {
-    let failure = Failure::of_error(error, error.hint());
-    match spawn_exit(error) {
-        NOT_FOUND => Failure::new(format!("{}: command not found ({})", lossy(program), failure.message))
-            .hint(Some("check the name, and that the policy's environment passes PATH (the presets do)".into())),
-        NOT_EXECUTABLE => Failure::new(format!("{}: cannot execute ({})", lossy(program), failure.message))
-            .hint(Some(
-                "the file is not executable, or the policy does not let the command execute it (procage explain ... exec PATH)".into(),
-            )),
-        _ => failure,
-    }
+    let why = match error {
+        SpawnError::Program { error, .. } => error,
+        _ => return Failure::of_error(error, error.hint()),
+    };
+    let (what, hint) = match spawn_exit(error) {
+        NOT_FOUND => (
+            "command not found",
+            "check the name, and that the policy's environment passes PATH (the presets do)",
+        ),
+        NOT_EXECUTABLE => (
+            "cannot execute",
+            "the file is not executable, or the policy does not let the command execute it (procage explain ... exec PATH)",
+        ),
+        _ => return Failure::of_error(error, error.hint()),
+    };
+    Failure::new(format!("{}: {what} ({why})", lossy(program))).hint(Some(hint.into()))
 }
 
 /// Opens a report or receipt file before the command starts: refused when

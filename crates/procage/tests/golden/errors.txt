@@ -225,8 +225,16 @@ SpawnError::Workdir
   plain: cannot start in the workdir /w: No such file or directory (os error 2)
   hint: create the directory, or set another on the command with current_dir
 
+SpawnError::Program
+  plain: cannot start jq: No such file or directory (os error 2)
+  hint: name the program by its path, or set PATH on the command
+
+SpawnError::Program #2
+  plain: cannot start /w/run: Permission denied (os error 13)
+  hint: make the file executable, or let the policy execute it (Cage::explain names the rule that decides)
+
 SpawnError::Walk
-  plain: /w has more than 10 entries to search for hard-deny paths
+  plain: /w has more than 10 entries to search for protected and hidden paths
   hint: raise the limit with CageOptions::with_walk_limit, or make the writable tree smaller
 
 SpawnError::MountMoved
@@ -249,7 +257,6 @@ SpawnError::Apply
 
 SpawnError::Io
   plain: No such file or directory (os error 2)
-  hint: name the program by its path, or set PATH on the command
 
 SpawnError::Script
   plain: /w/run.sh is a script: exec `never` and `program` run binaries only

@@ -3281,7 +3281,9 @@ fn the_program_allowance_is_per_spawn_and_per_file() {
     let mut tries = 0;
     let mut child = loop {
         match cage.spawn(&mut c) {
-            Err(SpawnError::Io(e)) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 => {
+            Err(SpawnError::Program { error, .. })
+                if error.raw_os_error() == Some(libc::ETXTBSY) && tries < 100 =>
+            {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }

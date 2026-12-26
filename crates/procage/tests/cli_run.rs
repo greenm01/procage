@@ -1,6 +1,6 @@
-//! `procage run` with caged children on a real kernel (constitution III):
+//! `procage run` with caged children on a real kernel:
 //! exit codes, signals, the report and receipt files, violations and
-//! their escaping (spec 059, SR-001 to SR-008). These fail, never skip,
+//! their escaping. These fail, never skip,
 //! inside another sandbox.
 
 #[path = "support/stability.rs"]
@@ -54,6 +54,19 @@ impl Ws {
             .args(extra);
         c.arg("--").args(command);
         c.current_dir(self.dir.path()).stdin(Stdio::null());
+        c
+    }
+
+    /// [`Ws::cmd`], started with SIGINT at its default: a test run started
+    /// in the background has it ignored, which `procage run` would keep.
+    fn interruptible(&self, extra: &[&str], command: &[&str]) -> Command {
+        let run = self.cmd(extra, command);
+        let mut c = Command::new("perl");
+        c.args(["-e", "$SIG{INT} = 'DEFAULT'; exec @ARGV or die", "--"])
+            .arg(run.get_program())
+            .args(run.get_args())
+            .current_dir(self.dir.path())
+            .stdin(Stdio::null());
         c
     }
 
@@ -112,6 +125,11 @@ fn a_command_that_did_not_start_is_125_126_or_127() {
     let out = ws.run(&["--report", arg(&report)], &[arg(&script)]);
     assert_eq!(out.status.code(), Some(126), "{}", text(&out.stderr));
     assert_eq!(ws.report()["started"], false);
+    // The directory, not the program, is what is missing.
+    let nowhere = ws.dir.join("nowhere");
+    let out = ws.run(&["-C", arg(&nowhere)], &["true"]);
+    assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(arg(&nowhere)));
     // A capability gap: nothing runs.
     let gap = if cfg!(target_os = "macos") {
         r#"{"version": 2, "process": {"exec": "never"}}"#
@@ -133,7 +151,7 @@ fn a_command_that_did_not_start_is_125_126_or_127() {
     assert!(!marker.exists());
 }
 
-/// SR-002: what a flag adds is shown and is in the policy the receipt names.
+/// What a flag adds is shown and is in the policy the receipt names.
 #[test]
 fn additions_are_listed_and_in_the_receipts_digest() {
     let ws = Ws::new("added");
@@ -190,7 +208,7 @@ fn additions_are_listed_and_in_the_receipts_digest() {
     assert_eq!(mode, 0o600);
 }
 
-/// SR-001: never a file the child may write, never through a link.
+/// Never a file the child may write, never through a link.
 #[test]
 fn report_files_are_safe_from_the_child() {
     let ws = Ws::new("files");
@@ -240,7 +258,7 @@ fn report_files_are_safe_from_the_child() {
     assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
 }
 
-/// SR-005: a policy file the child may write is called out.
+/// A policy file the child may write is called out.
 #[test]
 fn a_policy_the_child_may_rewrite_is_called_out() {
     let ws = Ws::new("selfpolicy");
@@ -271,7 +289,7 @@ fn alive(command: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// SR-008: a signal is passed on, the whole run ends, the receipt is
+/// A signal is passed on, the whole run ends, the receipt is
 /// written, the status says which signal.
 #[test]
 fn an_interrupt_is_passed_on_and_ends_the_run() {
@@ -280,7 +298,7 @@ fn an_interrupt_is_passed_on_and_ends_the_run() {
     // The descendant ignores SIGINT; the command does not.
     let script = "(trap '' INT; exec sleep 4159) & exec sleep 4158";
     let mut child = ws
-        .cmd(&["--receipt", arg(&receipt), "-q"], &["sh", "-c", script])
+        .interruptible(&["--receipt", arg(&receipt), "-q"], &["sh", "-c", script])
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -307,7 +325,7 @@ fn an_interrupt_is_passed_on_and_ends_the_run() {
     assert_eq!(r["exit"]["signal"], 2);
 }
 
-/// SR-008: the command starts with no signal blocked, so the forwarded
+/// The command starts with no signal blocked, so the forwarded
 /// signal reaches a handler it sets; a second signal ends the run.
 #[test]
 fn the_command_receives_the_signal_and_a_second_one_ends_the_run() {
@@ -332,7 +350,7 @@ fn the_command_receives_the_signal_and_a_second_one_ends_the_run() {
     assert!(!alive("sleep 4160"));
     // A command that ignores the signal: the second one ends the run.
     let mut child = ws
-        .cmd(
+        .interruptible(
             &["-q"],
             &["sh", "-c", "trap '' INT; sleep 4161; sleep 4161"],
         )
@@ -381,7 +399,7 @@ fn a_script_drives_a_caged_command() {
     );
 }
 
-/// SR-003 and SR-004 (macOS reports file denials; Linux reports system
+/// Denials reach the summary escaped (macOS reports file denials; Linux reports system
 /// calls only): a denied path with control characters is escaped, and a
 /// weakening suggestion is marked and never applied.
 #[cfg(target_os = "macos")]
@@ -490,4 +508,62 @@ fn a_run_memory_limit_names_its_option_and_its_end() {
         err.contains("reached its memory limit of 67108864 bytes"),
         "{err}"
     );
+}
+
+/// Started with a signal ignored (`nohup`), procage does not pass it on: the
+/// run survives it.
+#[test]
+fn a_signal_ignored_at_the_start_stays_ignored() {
+    let ws = Ws::new("nohup");
+    let (up, go) = (ws.dir.join("up"), ws.dir.join("go"));
+    let script = format!(
+        ": > {}; while [ ! -e {} ]; do sleep 0.05; done; exit 5",
+        up.display(),
+        go.display()
+    );
+    let run = ws.cmd(&["-q"], &["sh", "-c", &script]);
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "trap '' HUP; exec \"$@\"", "sh"])
+        .arg(run.get_program())
+        .args(run.get_args())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !up.exists() {
+        assert!(Instant::now() < deadline, "the run did not start");
+        assert!(child.try_wait().unwrap().is_none(), "the command ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..2 {
+        Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+}
+
+#[test]
+fn the_walk_limit_and_exemptions_are_taken_and_checked() {
+    let ws = Ws::new("walk");
+    let store = ws.dir.join("store");
+    let out = ws.run(
+        &["--walk-limit", "500000", "--link-exempt", arg(&store)],
+        &["true"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = ws.run(&["--walk-limit", "many"], &["true"]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(text(&out.stderr).contains("--walk-limit"));
+    // Linux visits the writable trees before the command starts.
+    if cfg!(target_os = "linux") && std::env::var("PROCAGE_EXPECT_TIER").as_deref() == Ok("T1") {
+        for i in 0..20 {
+            std::fs::write(ws.dir.join(&format!("f{i}")), "").unwrap();
+        }
+        let out = ws.run(&["--walk-limit", "5"], &["true"]);
+        assert_eq!(out.status.code(), Some(125));
+        assert!(text(&out.stderr).contains("raise the limit with --walk-limit"));
+    }
 }

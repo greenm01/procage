@@ -64,6 +64,8 @@ Nothing is weakened unless you name it, as with [`Cage::fit`](@/docs/fitting.md)
 
 `--cgroup DIR` (Linux) weakens nothing: it names your cgroup v2 directory for the runs' own, which `limits.run_memory_bytes` [needs](@/docs/linux.md#memory-limit-for-the-run). `procage check` and `procage explain` take it too.
 
+`--walk-limit N` and `--link-exempt PATH` are for large or hard-linked workspaces: how many entries a run may visit to find the files it must protect (1,000,000), and a tree whose protected files may have [another name](@/docs/audits.md), such as a clone's `.git/objects`.
+
 `--profile-cache DIR` (macOS) keeps compiled policies in `DIR`, so that later runs skip the compile (about 8 ms). `DIR` must be yours alone: [who can write it decides what your runs may do](@/docs/macos.md#profile-cache). `procage check` and `procage explain` take it too.
 
 When the host cannot enforce the policy, nothing runs: `procage` exits 125 and lists each gap with the argument that would accept it. `--dry-run` prints the effective policy as JSON and runs nothing.
@@ -74,13 +76,13 @@ When the host cannot enforce the policy, nothing runs: `procage` exits 125 and l
 |---|---|
 | 0–255 | the command's own status |
 | 128+N | the command was ended by signal N, or procage ended the run after receiving signal N |
-| 125 | procage could not start the command: a usage error, an invalid policy, a capability gap, an unsafe report path |
+| 125 | procage could not start the command: a usage error, an invalid policy, a capability gap, a missing directory, an unsafe report path |
 | 126 | the program cannot be executed (not executable, or the policy does not let the command execute it) |
 | 127 | the program was not found |
 
 ### Signals
 
-The first `SIGINT`, `SIGTERM` or `SIGHUP` is passed to the command's process group; a second one ends the run at once. When the command exits, every process left in the run is ended, as when the library's `Child` is dropped. The receipt and report are written in both cases.
+A signal `procage` was started with ignored (`nohup`) stays ignored. The first other `SIGINT`, `SIGTERM` or `SIGHUP` is passed to the command's process group; a second one ends the run at once. When the command exits, every process left in the run is ended, as when the library's `Child` is dropped. The receipt and report are written in both cases.
 
 ### Receipts and reports
 

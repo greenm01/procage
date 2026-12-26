@@ -449,7 +449,20 @@ pub(crate) fn resolve_policy(policy: &Policy) -> Result<(Policy, Vec<PathRewrite
             r.links.push(link);
         }
     }
+    // The directories above the run's temporary directory: a shell's
+    // `cd "$TMPDIR"` and `ls -la` look at each.
+    let tmpdir = policy
+        .grants
+        .iter()
+        .any(|g| g.name.as_str() == procage_policy::TMPDIR_GRANT);
+    if tmpdir && let Ok(root) = std::fs::canonicalize(std::env::temp_dir()) {
+        let above = root
+            .ancestors()
+            .filter_map(|p| AbsPath::new(p.as_os_str().as_bytes()).ok());
+        r.links.extend(above);
+    }
     r.links.sort();
+    r.links.dedup();
     let rule = Rule::new(
         Effect::Allow,
         vec![Operation::FileReadMetadata],

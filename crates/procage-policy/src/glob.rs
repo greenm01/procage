@@ -266,43 +266,31 @@ impl Glob {
         at[len]
     }
 
-    /// Like [`Glob::to_sbpl_regex`], with every ASCII letter matched in
-    /// either case (`.ssh` becomes `\\.[sS][sS][hH]`), for names on
-    /// case-insensitive volumes.
-    pub fn to_sbpl_regex_folded(&self) -> String {
-        let mut out = String::from("^");
-        for token in &self.tokens {
-            match token {
-                Token::Literal(c) if c.is_ascii_alphabetic() => {
-                    out.push('[');
-                    out.push(c.to_ascii_lowercase());
-                    out.push(c.to_ascii_uppercase());
-                    out.push(']');
-                }
-                Token::Literal(c) => {
-                    if REGEX_META.contains(c) {
-                        out.push('\\');
-                    }
-                    out.push(*c);
-                }
-                Token::Star => out.push_str("[^/]*"),
-                Token::Question => out.push_str("[^/]"),
-                Token::AnyDirs => out.push_str("(.*/)?"),
-                Token::AnyBelow => out.push_str("(/.*)?"),
-            }
-        }
-        out.push('$');
-        out
-    }
-
     /// The SBPL regular expression for this glob, anchored with `^` and `$`.
     ///
     /// The result is regex text, not a quoted SBPL string; the profile writer
     /// passes it through the one quoting function like any other value.
     pub fn to_sbpl_regex(&self) -> String {
+        self.regex(false)
+    }
+
+    /// Like [`Glob::to_sbpl_regex`], with every ASCII letter matched in
+    /// either case (`.ssh` becomes `\\.[sS][sS][hH]`), for names on
+    /// case-insensitive volumes.
+    pub fn to_sbpl_regex_folded(&self) -> String {
+        self.regex(true)
+    }
+
+    fn regex(&self, folded: bool) -> String {
         let mut out = String::from("^");
         for token in &self.tokens {
             match token {
+                Token::Literal(c) if folded && c.is_ascii_alphabetic() => {
+                    out.push('[');
+                    out.push(c.to_ascii_lowercase());
+                    out.push(c.to_ascii_uppercase());
+                    out.push(']');
+                }
                 Token::Literal(c) => {
                     if REGEX_META.contains(c) {
                         out.push('\\');
