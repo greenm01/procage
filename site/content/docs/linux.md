@@ -127,7 +127,7 @@ On T1 another process with write access could replace a planned mount path with 
 
 A policy that reads `/` reaches the paths of the `secrets`, `trust-handoff` and `persistence` classes, and other processes' `/proc` entries.
 
-- On **T1** the class paths that exist at spawn are masked.
+- On **T1** the class paths that exist at spawn are masked. A directory of your own that the set-up cannot search (mode 000) is masked as a whole.
 - On **T2** a hidden path (an `Access::Hide` rule, or the secrets class) that no write rule reaches is kept out by granting the trees around it entry by entry, as listed at spawn: entries added later on the way are denied, the directories on the way cannot be listed, symbolic links on the way are not followed, and `stat` of the hidden path still works.
 - A hidden or protected path **inside a writable tree** cannot be kept out on T2, and a write grant bound around one fails the spawn.
 

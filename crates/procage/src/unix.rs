@@ -329,24 +329,41 @@ pub(crate) fn release_stdio(command: &mut Command) {
 /// One spawn's child sequence on a `Command`. std keeps every `pre_exec`
 /// closure a command was given, so spawning it again would run the
 /// sequences of its earlier spawns first (and fail at the second `setsid`).
-/// Dropped once the spawn (or exec) returned, this marks its sequence
-/// spent: later children skip it. It must live until then.
-pub(crate) struct Installed(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// Dropped once the spawn (or exec) returned, this drops the sequence's
+/// plan, with every descriptor it holds: later children have nothing to
+/// run. It must live until then.
+pub(crate) struct Installed(Box<dyn Fn() + Send + Sync>);
 
 impl Installed {
-    /// The guard, and the check its sequence makes first: `true` when spent.
-    pub(crate) fn new() -> (Installed, impl Fn() -> bool + Send + Sync + 'static) {
-        let spent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let check = spent.clone();
-        (Installed(spent), move || {
-            check.load(std::sync::atomic::Ordering::Acquire)
+    /// The guard, and the closure for `pre_exec`, which runs `plan` with
+    /// `run`. The lock is only ever free in a child: the caller holds the
+    /// `Command` for as long as the spawn takes, and the guard is dropped
+    /// after it. `try_lock` is one atomic operation.
+    pub(crate) fn new<T: Send + 'static>(
+        plan: T,
+        run: impl Fn(&mut T) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> (
+        Installed,
+        impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(plan)));
+        let childs = slot.clone();
+        let clear = move || {
+            let plan = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(plan);
+        };
+        (Installed(Box::new(clear)), move || {
+            match childs.try_lock() {
+                Ok(mut plan) => plan.as_mut().map_or(Ok(()), &run),
+                Err(_) => Err(std::io::Error::from_raw_os_error(libc::EDEADLK)),
+            }
         })
     }
 }
 
 impl Drop for Installed {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        (self.0)();
     }
 }
 
@@ -366,101 +383,6 @@ impl Drop for TmpdirGuard {
         if let Some(dir) = self.0.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_sweep_ends_only_with_a_clear_look() {
-        let mut looks = [false, false, true, false].into_iter();
-        sweep_for(Duration::MAX, || Ok(looks.next().unwrap())).unwrap();
-        assert_eq!(looks.len(), 1);
-        assert!(sweep_for(Duration::from_millis(5), || Ok(false)).is_err());
-        // Out of time, the last look still counts.
-        sweep_for(Duration::ZERO, || Ok(true)).unwrap();
-        assert!(sweep_for(SWEEP, || Err(io::ErrorKind::NotFound.into())).is_err());
-    }
-
-    #[test]
-    fn programs_are_found_as_execvp_finds_them() {
-        let mut c = Command::new("sh");
-        c.env("PATH", "/nonexistent:/bin");
-        assert_eq!(find_program(&c).unwrap(), PathBuf::from("/bin/sh"));
-        let mut c = Command::new("procage-no-such-program");
-        c.env("PATH", "/bin:/usr/bin");
-        let err = find_program(&c).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-        assert!(err.to_string().contains("procage-no-such-program"), "{err}");
-        assert!(find_program(&Command::new("/bin/sh")).is_ok());
-        assert!(find_program(&Command::new("/etc/hosts")).is_err());
-        let mut c = Command::new("./sh");
-        c.current_dir("/bin");
-        assert!(find_program(&c).is_ok());
-        // Without PATH in the environment, the execvp default applies.
-        let mut c = Command::new("sh");
-        c.env_clear();
-        assert!(find_program(&c).is_ok());
-    }
-
-    #[test]
-    fn a_program_is_allowed_and_a_script_is_not() {
-        let a = program_allowance(&Command::new("/bin/sh")).unwrap();
-        assert!(a.program.is_absolute());
-        #[cfg(target_os = "linux")]
-        if let Some(i) = &a.interpreter {
-            assert!(i.is_absolute() && i.is_file(), "{}", i.display());
-        }
-        let dir = std::env::temp_dir().join(format!("procage-script-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("s");
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-        let err = program_allowance(&Command::new(&script)).unwrap_err();
-        assert!(matches!(err, AllowanceError::Script(_)), "{err:?}");
-        let _ = std::fs::remove_dir_all(dir);
-        let err = program_allowance(&Command::new("procage-no-such-program")).unwrap_err();
-        assert!(matches!(err, AllowanceError::Io(_)), "{err:?}");
-    }
-
-    #[test]
-    fn the_observer_works_with_this_std() {
-        assert!(observer_works());
-    }
-
-    #[test]
-    fn values_cannot_fake_a_clear() {
-        let mut c = Command::new("p");
-        c.arg("\n        clear: true,\n")
-            .arg("env: CommandEnv {")
-            .env("V", "env: CommandEnv {\nclear: true,");
-        assert_eq!(cleared(&c), Some(false));
-        c.env_clear();
-        assert_eq!(cleared(&c), Some(true));
-        let mut d = Command::new("env: CommandEnv {\n    clear: true,");
-        d.current_dir("/tmp/env: CommandEnv {\nclear: true,");
-        assert_eq!(cleared(&d), Some(false));
-    }
-
-    #[test]
-    fn an_unexpected_shape_is_unknown() {
-        assert_eq!(observe("env: CommandEnv {\n  cleared: yes,"), None);
-        assert_eq!(observe("Command {\n}"), Some(false));
-    }
-
-    #[test]
-    fn the_decision_fails_closed_only_for_passthrough() {
-        let pass = EnvPolicy::Passthrough { deny: vec![] };
-        let allow = EnvPolicy::Allowlist(vec!["PATH".into()]);
-        assert!(decide(true, Some(true), &pass).unwrap());
-        assert!(!decide(true, Some(false), &pass).unwrap());
-        assert!(decide(false, Some(false), &pass).is_err());
-        assert!(decide(true, None, &pass).is_err());
-        assert!(!decide(false, Some(true), &allow).unwrap());
-        assert!(decide(true, Some(true), &allow).unwrap());
     }
 }
 
@@ -567,5 +489,100 @@ pub(crate) fn no_proxy(policy: &procage_policy::Policy) -> Result<(), crate::Cag
     match policy.net {
         procage_policy::Network::Proxy(_) => Err(crate::CageError::ProxyFeature),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sweep_ends_only_with_a_clear_look() {
+        let mut looks = [false, false, true, false].into_iter();
+        sweep_for(Duration::MAX, || Ok(looks.next().unwrap())).unwrap();
+        assert_eq!(looks.len(), 1);
+        assert!(sweep_for(Duration::from_millis(5), || Ok(false)).is_err());
+        // Out of time, the last look still counts.
+        sweep_for(Duration::ZERO, || Ok(true)).unwrap();
+        assert!(sweep_for(SWEEP, || Err(io::ErrorKind::NotFound.into())).is_err());
+    }
+
+    #[test]
+    fn programs_are_found_as_execvp_finds_them() {
+        let mut c = Command::new("sh");
+        c.env("PATH", "/nonexistent:/bin");
+        assert_eq!(find_program(&c).unwrap(), PathBuf::from("/bin/sh"));
+        let mut c = Command::new("procage-no-such-program");
+        c.env("PATH", "/bin:/usr/bin");
+        let err = find_program(&c).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("procage-no-such-program"), "{err}");
+        assert!(find_program(&Command::new("/bin/sh")).is_ok());
+        assert!(find_program(&Command::new("/etc/hosts")).is_err());
+        let mut c = Command::new("./sh");
+        c.current_dir("/bin");
+        assert!(find_program(&c).is_ok());
+        // Without PATH in the environment, the execvp default applies.
+        let mut c = Command::new("sh");
+        c.env_clear();
+        assert!(find_program(&c).is_ok());
+    }
+
+    #[test]
+    fn a_program_is_allowed_and_a_script_is_not() {
+        let a = program_allowance(&Command::new("/bin/sh")).unwrap();
+        assert!(a.program.is_absolute());
+        #[cfg(target_os = "linux")]
+        if let Some(i) = &a.interpreter {
+            assert!(i.is_absolute() && i.is_file(), "{}", i.display());
+        }
+        let dir = std::env::temp_dir().join(format!("procage-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("s");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let err = program_allowance(&Command::new(&script)).unwrap_err();
+        assert!(matches!(err, AllowanceError::Script(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(dir);
+        let err = program_allowance(&Command::new("procage-no-such-program")).unwrap_err();
+        assert!(matches!(err, AllowanceError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn the_observer_works_with_this_std() {
+        assert!(observer_works());
+    }
+
+    #[test]
+    fn values_cannot_fake_a_clear() {
+        let mut c = Command::new("p");
+        c.arg("\n        clear: true,\n")
+            .arg("env: CommandEnv {")
+            .env("V", "env: CommandEnv {\nclear: true,");
+        assert_eq!(cleared(&c), Some(false));
+        c.env_clear();
+        assert_eq!(cleared(&c), Some(true));
+        let mut d = Command::new("env: CommandEnv {\n    clear: true,");
+        d.current_dir("/tmp/env: CommandEnv {\nclear: true,");
+        assert_eq!(cleared(&d), Some(false));
+    }
+
+    #[test]
+    fn an_unexpected_shape_is_unknown() {
+        assert_eq!(observe("env: CommandEnv {\n  cleared: yes,"), None);
+        assert_eq!(observe("Command {\n}"), Some(false));
+    }
+
+    #[test]
+    fn the_decision_fails_closed_only_for_passthrough() {
+        let pass = EnvPolicy::Passthrough { deny: vec![] };
+        let allow = EnvPolicy::Allowlist(vec!["PATH".into()]);
+        assert!(decide(true, Some(true), &pass).unwrap());
+        assert!(!decide(true, Some(false), &pass).unwrap());
+        assert!(decide(false, Some(false), &pass).is_err());
+        assert!(decide(true, None, &pass).is_err());
+        assert!(!decide(false, Some(true), &allow).unwrap());
+        assert!(decide(true, Some(true), &allow).unwrap());
     }
 }

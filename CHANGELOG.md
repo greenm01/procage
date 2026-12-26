@@ -6,6 +6,54 @@ All notable changes to procage are listed here. The format follows
 
 ## [Unreleased]
 
+**Security fixes for macOS and Linux: update.**
+
+### Added
+
+- **Agents' worktrees are workspaces.** A checkout in `.claude/worktrees`,
+  `.codex/worktrees` or `.cursor/worktrees` can be made writable without
+  waiving `trust-handoff`; the protected names inside it stay denied.
+- `Glob::matches` and `Glob::matches_folded`; `FromStr` for `Glob` and
+  `AbsPath`; `ClassPaths::named`.
+
+### Security
+
+- **macOS: a protected path could be created by a rename.** Where a protected
+  path, or a name such as `.cargo/config.toml`, did not exist yet, a program
+  could prepare its directory elsewhere and rename it into place. An existing
+  one could be moved away with its directory.
+- **macOS: a directory rename carried files out of a protect or hide glob**,
+  so that a hidden `.env` became readable in another writable tree.
+- **macOS: a hidden Unix socket could be connected to** with
+  `Network::All`.
+- **macOS: class entries kept behind a link** (`~/.ssh` in a dotfiles
+  directory), or in a home outside `/Users`, were not denied.
+- **Linux tier T1: relative paths passed beneath a mask.** With a working
+  directory inside a protected or hidden directory, a program reached the
+  files by a relative path.
+- **Linux tier T1: a mask was gone once the host replaced the file** (an
+  editor's save, `git config`). It is put back at once, or the run ends.
+- **Linux tier T1: a protected path could be made anew** by renaming the
+  directory above it, a hidden link hid the link only, a mount below a
+  protected directory stayed writable, and a directory closed to the set-up
+  (mode 000) was taken for empty.
+- **Linux: a rule's path was looked up again at each spawn**, so a link planted
+  after the cage was made widened the rule. The spawn fails now.
+- **Linux: `prlimit` on the user's other processes** could end them, and
+  below Landlock ABI 9 a datagram socket pair reached Unix sockets that the
+  policy refused.
+- The handoff audit missed files written through a grant, a rule for one
+  file or a glob, git directories with a lower-case `head`, and names in
+  letters some volumes fold. The link check missed hidden files that differ
+  from their pattern in case.
+
+### Changed
+
+- Linux: moving a directory that lies between a writable tree and a masked
+  home or system path fails.
+- Linux: above 256 connects waiting for a supervised run's answer, further
+  ones fail with `EAGAIN`.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added

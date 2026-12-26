@@ -109,6 +109,10 @@ pub enum Filter {
     FileRegex(String),
     /// `(path-ancestors "…")`.
     PathAncestors(Vec<u8>),
+    /// `(vnode-type DIRECTORY)`.
+    Directory,
+    /// `(require-all …)`: every one of these matches.
+    All(Vec<Filter>),
     /// `(extension "…")`; the value is the extension class.
     Extension(String),
     /// `(global-name "…")`.
@@ -144,6 +148,38 @@ pub enum Filter {
     /// `(info-type "…")`: the kind of system information a `system-info`
     /// operation asks for, e.g. `vfs.disk-space` (free space on a volume).
     InfoType(String),
+}
+
+impl Filter {
+    /// Every raw value this filter would quote.
+    fn values(&self) -> Vec<&[u8]> {
+        match self {
+            Filter::All(filters) => filters.iter().flat_map(Filter::values).collect(),
+            Filter::Literal(v)
+            | Filter::Subpath(v)
+            | Filter::PathAncestors(v)
+            | Filter::RemoteUnixSocket(v) => alloc::vec![v.as_slice()],
+            Filter::Regex(s)
+            | Filter::FileRegex(s)
+            | Filter::Extension(s)
+            | Filter::GlobalName(s)
+            | Filter::GlobalNamePrefix(s)
+            | Filter::SysctlName(s)
+            | Filter::SysctlNamePrefix(s)
+            | Filter::XpcServiceNamePrefix(s)
+            | Filter::RemoteIp(s)
+            | Filter::LocalIp(s)
+            | Filter::IpcPosixName(s)
+            | Filter::InfoType(s) => alloc::vec![s.as_bytes()],
+            Filter::RemoteIpParam(name) => alloc::vec![name.as_bytes()],
+            Filter::Target(_)
+            | Filter::Directory
+            | Filter::OutsideSameSandbox
+            | Filter::FcntlCommand(_)
+            | Filter::FileMode(_)
+            | Filter::IoctlCommand(_) => Vec::new(),
+        }
+    }
 }
 
 /// Why a deny rule denies: the code a denial message carries after the run
@@ -254,30 +290,7 @@ impl Rule {
 
     /// Every raw value this rule would quote, for checking before rendering.
     pub fn values(&self) -> impl Iterator<Item = &[u8]> {
-        self.filters.iter().filter_map(|f| match f {
-            Filter::Literal(v)
-            | Filter::Subpath(v)
-            | Filter::PathAncestors(v)
-            | Filter::RemoteUnixSocket(v) => Some(v.as_slice()),
-            Filter::Regex(s)
-            | Filter::FileRegex(s)
-            | Filter::Extension(s)
-            | Filter::GlobalName(s)
-            | Filter::GlobalNamePrefix(s)
-            | Filter::SysctlName(s)
-            | Filter::SysctlNamePrefix(s)
-            | Filter::XpcServiceNamePrefix(s)
-            | Filter::RemoteIp(s)
-            | Filter::LocalIp(s)
-            | Filter::IpcPosixName(s)
-            | Filter::InfoType(s) => Some(s.as_bytes()),
-            Filter::RemoteIpParam(name) => Some(name.as_bytes()),
-            Filter::Target(_)
-            | Filter::OutsideSameSandbox
-            | Filter::FcntlCommand(_)
-            | Filter::FileMode(_)
-            | Filter::IoctlCommand(_) => None,
-        })
+        self.filters.iter().flat_map(Filter::values)
     }
 
     /// Renders the rule; long values become parameters in `params`.
@@ -376,6 +389,16 @@ fn render_filter(filter: &Filter, params: &mut Params) -> Result<String, EscapeE
             string_value(s.as_bytes(), params)?
         ),
         Filter::PathAncestors(v) => format!("(path-ancestors {})", string_value(v, params)?),
+        Filter::Directory => "(vnode-type DIRECTORY)".to_string(),
+        Filter::All(filters) => {
+            let mut out = String::from("(require-all");
+            for filter in filters {
+                out.push(' ');
+                out.push_str(&render_filter(filter, params)?);
+            }
+            out.push(')');
+            out
+        }
         Filter::Extension(s) => format!("(extension {})", string_value(s.as_bytes(), params)?),
         Filter::GlobalName(s) => format!("(global-name {})", string_value(s.as_bytes(), params)?),
         Filter::GlobalNamePrefix(s) => format!(

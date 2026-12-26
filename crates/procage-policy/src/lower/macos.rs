@@ -10,6 +10,7 @@ use super::{
     SeatbeltPlan, Target, fs_construct, subject_of,
 };
 use crate::explain::Decider;
+use crate::glob::Glob;
 use crate::policy::{
     Access, Base, Exec, FsTarget, HardDenyClass, Lifetime, Network, Policy, Ports, Signals, Tty,
 };
@@ -116,6 +117,101 @@ fn raw_filter(filter: &seatbelt::Filter) -> Vec<Filter> {
     }
 }
 
+/// What keeps the paths a `Protect` or `Hide` glob matches in place.
+///
+/// Seatbelt checks a rename of a directory on the directory alone: what it
+/// holds takes its new path unchecked, out from under the pattern, or into it.
+struct GlobGuards {
+    /// Directories that stay: a file below one matches because of its name.
+    fixed: Vec<Glob>,
+    /// Of these, the ones with a name of their own: none may appear, or a
+    /// prepared directory would bring in files the pattern protects.
+    named: Vec<Glob>,
+    /// The part after the first `**`, in any directory. Directories below
+    /// that `**` may move, so where the child can write, the part is denied
+    /// wherever it lands.
+    tail: Option<Glob>,
+}
+
+/// The [`GlobGuards`] of `glob`; `None` for one that escapes a slash, whose
+/// components cannot be told apart.
+fn glob_guards(glob: &Glob) -> Option<GlobGuards> {
+    let all: Vec<&str> = glob.as_str().split('/').skip(1).collect();
+    let parts = match all.split_last() {
+        Some((&"**", above)) => above,
+        _ => &all[..],
+    };
+    let of = |parts: &[&str]| Glob::new(&format!("/{}", parts.join("/"))).ok();
+    let first = parts.iter().position(|p| *p == "**");
+    let mut guards = GlobGuards {
+        fixed: Vec::new(),
+        named: Vec::new(),
+        tail: None,
+    };
+    for end in 1..parts.len() {
+        if first == Some(end - 1) {
+            continue;
+        }
+        let dir = of(&parts[..end])?;
+        if parts[end - 1].chars().any(|c| !matches!(c, '*' | '?')) {
+            guards.named.push(dir.clone());
+        }
+        guards.fixed.push(dir);
+    }
+    if let Some(at) = first.filter(|&at| at > 0) {
+        guards.tail = Some(of(&all[at..])?);
+    }
+    Some(guards)
+}
+
+/// Where the child may write whole trees: a directory can only be moved
+/// there. The trees below `glob`'s own fixed directories are left out when
+/// they lie inside its first `**`, whose files the glob itself matches.
+fn writable_trees(policy: &Policy, glob: &Glob) -> Vec<Filter> {
+    let source = glob.as_str();
+    let base = source.split("/**").next().unwrap_or("");
+    let own = |p: &crate::path::AbsPath| {
+        !base.contains(['*', '?', '\\'])
+            && p.as_bytes()
+                .strip_prefix(base.as_bytes())
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
+    };
+    let mut out: Vec<Filter> = policy
+        .fs
+        .iter()
+        .filter(|r| r.access == Access::Write)
+        .filter(|r| match &r.target {
+            FsTarget::Subpath(p) => !own(p),
+            FsTarget::Literal(_) => false,
+            FsTarget::Glob(_) => true,
+        })
+        .map(|r| path_filter(&r.target))
+        .collect();
+    out.extend(
+        policy
+            .grants
+            .iter()
+            .filter(|g| g.access == Access::Write)
+            .map(|g| Filter::Extension(format!("procage.{}", g.name))),
+    );
+    if let Some(layer) = &policy.seatbelt {
+        let writes = |r: &&seatbelt::Rule| {
+            r.effect == Effect::Allow
+                && r.ops.iter().any(|op| {
+                    let op = op.as_str();
+                    op.starts_with("file-write") || matches!(op, "file*" | "default")
+                })
+        };
+        for rule in layer.rules.iter().filter(writes) {
+            if rule.filters.is_empty() {
+                out.push(Filter::Subpath(b"/".to_vec()));
+            }
+            out.extend(rule.filters.iter().flat_map(raw_filter));
+        }
+    }
+    out
+}
+
 /// The hard-deny rules of `class` for `policy`.
 fn hard_deny(class: HardDenyClass, policy: &Policy) -> Vec<Rule> {
     let deny = |ops: &[&str], filters: Vec<Filter>| Rule::new(Effect::Deny, ops, filters);
@@ -183,10 +279,29 @@ fn hard_deny(class: HardDenyClass, policy: &Policy) -> Vec<Rule> {
                         Access::Protect | Access::Hide,
                         FsTarget::Subpath(p) | FsTarget::Literal(p),
                     ) => {
+                        // Neither moved away nor, where one is missing yet,
+                        // brought in with the path prepared inside.
                         rules.push(deny(
-                            &["file-write-unlink"],
+                            &["file-write-create", "file-write-unlink"],
                             vec![Filter::PathAncestors(p.as_bytes().to_vec())],
                         ));
+                    }
+                    (Access::Protect | Access::Hide, FsTarget::Glob(g)) => {
+                        let Some(guards) = glob_guards(g) else {
+                            continue;
+                        };
+                        let dirs = |globs: &[Glob]| {
+                            globs
+                                .iter()
+                                .map(|g| directory(Filter::Regex(g.to_sbpl_regex())))
+                                .collect::<Vec<_>>()
+                        };
+                        if !guards.fixed.is_empty() {
+                            rules.push(deny(&["file-write-unlink"], dirs(&guards.fixed)));
+                        }
+                        if rule.access == Access::Protect && !guards.named.is_empty() {
+                            rules.push(deny(&["file-write-create"], dirs(&guards.named)));
+                        }
                     }
                     _ => {}
                 }
@@ -197,14 +312,19 @@ fn hard_deny(class: HardDenyClass, policy: &Policy) -> Vec<Rule> {
             &["file-ioctl"],
             vec![Filter::IoctlCommand(0x8001_7472)],
         )],
-        HardDenyClass::Secrets => {
-            vec![deny(&["file-read*", "file-write*"], grouped(folded(class)))]
-        }
+        HardDenyClass::Secrets => vec![
+            deny(&["file-read*", "file-write*"], grouped(folded(class))),
+            deny(&["file-write-unlink"], holders(class)),
+        ],
         // The names and their subtrees, then the git entries themselves: no
         // `.git` in any form, and no swapping a git directory that holds
         // control files (a rename carries the names inside it unchecked).
         HardDenyClass::TrustHandoff => vec![
-            deny(&["file-write*"], grouped(folded(class))),
+            deny(&["file-write-create", "file-write-unlink"], holders(class)),
+            deny(
+                &["file-write*"],
+                grouped(folded(class).into_iter().chain(agent_names()).collect()),
+            ),
             deny(
                 &["file-write*"],
                 grouped(
@@ -215,7 +335,10 @@ fn hard_deny(class: HardDenyClass, policy: &Policy) -> Vec<Rule> {
                 ),
             ),
         ],
-        HardDenyClass::Persistence => vec![deny(&["file-write*"], grouped(folded(class)))],
+        HardDenyClass::Persistence => vec![
+            deny(&["file-write-create", "file-write-unlink"], holders(class)),
+            deny(&["file-write*"], grouped(folded(class))),
+        ],
         // A path filter on a network operation matches Unix-socket addresses
         // only, by the socket a path resolves to.
         HardDenyClass::ContainerEngines => {
@@ -225,6 +348,25 @@ fn hard_deny(class: HardDenyClass, policy: &Policy) -> Vec<Rule> {
         | HardDenyClass::Namespaces
         | HardDenyClass::SocketFamilies => vec![],
     }
+}
+
+fn directory(filter: Filter) -> Filter {
+    Filter::All(vec![filter, Filter::Directory])
+}
+
+/// The directories inside the names of a data-driven class (`.cargo` in
+/// `.cargo/config.toml`), which a rename would move away or bring in with
+/// the names in them.
+fn holders(class: HardDenyClass) -> Vec<Filter> {
+    grouped(
+        crate::presets::holders(class)
+            .iter()
+            .map(|g| Filter::Regex(g.to_sbpl_regex_folded()))
+            .collect(),
+    )
+    .into_iter()
+    .map(directory)
+    .collect()
 }
 
 /// The longest regular expression [`grouped`] builds: libsandbox refuses a
@@ -298,6 +440,63 @@ fn grouped(filters: Vec<Filter>) -> Vec<Filter> {
     out
 }
 
+/// The trust-handoff names that hold [`AGENT_WORKTREES`]: the name, its
+/// worktrees directory, and everything in it but that directory's entries.
+/// POSIX expressions have no "not this word", so [`any_but`] spells it out.
+///
+/// [`AGENT_WORKTREES`]: crate::presets::AGENT_WORKTREES
+fn agent_names() -> Vec<Filter> {
+    // The names of each worktrees directory share one expression.
+    let mut dirs: Vec<(&str, Vec<String>)> = Vec::new();
+    for name in crate::presets::HANDOFF_ANYWHERE {
+        let Some(dir) = crate::presets::worktrees_of(name) else {
+            continue;
+        };
+        let Ok(glob) = Glob::new(&format!("/{name}")) else {
+            continue;
+        };
+        let folded = glob.to_sbpl_regex_folded();
+        let spelled = folded.trim_start_matches("^/").trim_end_matches('$');
+        match dirs.iter_mut().find(|(d, _)| *d == dir) {
+            Some((_, names)) => names.push(spelled.into()),
+            None => dirs.push((dir, vec![spelled.into()])),
+        }
+    }
+    dirs.iter()
+        .map(|(dir, names)| {
+            let word: String = dir.chars().map(either_case).collect();
+            Filter::Regex(format!(
+                "^/(.*/)?({})(/({word}|({})(/.*)?))?$",
+                names.join("|"),
+                any_but(dir)
+            ))
+        })
+        .collect()
+}
+
+fn either_case(c: char) -> String {
+    format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+}
+
+/// The alternatives for every path component but `word` (lower-case letters,
+/// in either case): it leaves the word at some letter, ends early, or goes
+/// on. They stay flat: libsandbox's compiler corrupts memory on deeply
+/// nested groups.
+fn any_but(word: &str) -> String {
+    let mut out = String::new();
+    let mut read = String::new();
+    for c in word.chars() {
+        let (lower, upper) = (c.to_ascii_lowercase(), c.to_ascii_uppercase());
+        if read.is_empty() {
+            out = format!("[^{lower}{upper}/][^/]*");
+        } else {
+            out.push_str(&format!("|{read}([^{lower}{upper}/][^/]*)?"));
+        }
+        read.push_str(&either_case(c));
+    }
+    format!("{out}|{read}[^/]+")
+}
+
 /// The case-folded pattern filters of a data-driven class.
 fn folded(class: HardDenyClass) -> Vec<Filter> {
     crate::presets::patterns(class)
@@ -350,6 +549,40 @@ pub(crate) fn emit(policy: &Policy, options: &LowerOptions) -> Result<Emitted, L
             r,
             Decider::Rule(rule.clone()),
         );
+        // A directory moved out of the pattern's tree takes its files along.
+        if let (Access::Protect | Access::Hide, FsTarget::Glob(g)) = (rule.access, &rule.target)
+            && !policy.waive.contains(&HardDenyClass::RenameAnchors)
+        {
+            let Some(guards) = glob_guards(g) else {
+                ledger.outcome(
+                    construct,
+                    Outcome::Unsupported,
+                    Some(subject_of(&rule.target)),
+                    "a glob with an escaped slash",
+                );
+                continue;
+            };
+            let trees = writable_trees(policy, g);
+            if let Some(tail) = guards.tail.filter(|_| !trees.is_empty()) {
+                let tail = Filter::Regex(tail.to_sbpl_regex());
+                let filters = trees
+                    .into_iter()
+                    .map(|tree| Filter::All(vec![tree, tail.clone()]))
+                    .collect();
+                let reason = match rule.access {
+                    Access::Protect => DenyReason::Protect,
+                    _ => DenyReason::Hide,
+                };
+                push(
+                    &mut ledger,
+                    &mut within,
+                    construct,
+                    Some(subject_of(&rule.target)),
+                    Rule::new(Effect::Deny, ops(rule.access), filters).because(reason),
+                    Decider::Rule(rule.clone()),
+                );
+            }
+        }
     }
 
     let mut grants = Vec::new();
@@ -578,15 +811,14 @@ pub(crate) fn emit(policy: &Policy, options: &LowerOptions) -> Result<Emitted, L
                 Decider::Setting("ipc.unix_sockets"),
             );
         }
-        // A hidden path stays unreachable through its sockets too.
+    }
+    // A hidden path stays unreachable through its sockets too: no file rule
+    // sees a connect.
+    if policy.net == Network::All || !policy.ipc.unix_sockets.is_empty() {
         for rule in policy.fs.iter().filter(|r| r.access == Access::Hide) {
-            let filter = match &rule.target {
-                FsTarget::Subpath(p) => Filter::Subpath(p.as_bytes().to_vec()),
-                FsTarget::Literal(p) => Filter::Literal(p.as_bytes().to_vec()),
-                FsTarget::Glob(_) => continue,
-            };
             within.push((
-                Rule::new(Effect::Deny, &UNIX_OPS, vec![filter]).because(DenyReason::Hide),
+                Rule::new(Effect::Deny, &UNIX_OPS, vec![path_filter(&rule.target)])
+                    .because(DenyReason::Hide),
                 Decider::Rule(rule.clone()),
             ));
         }
@@ -822,6 +1054,62 @@ pub(super) fn lower(policy: &Policy, options: &LowerOptions) -> Result<SeatbeltP
 mod tests {
     use super::*;
     use crate::explain::regex::Regex;
+
+    /// The trust-handoff expressions (macOS) and [`ClassPaths::named`]
+    /// (Linux, the audit) agree on every arrangement of these components.
+    ///
+    /// [`ClassPaths::named`]: crate::linux::ClassPaths::named
+    #[test]
+    fn the_expressions_and_the_matcher_name_the_same_paths() {
+        let regexes: Vec<Regex> = folded(HardDenyClass::TrustHandoff)
+            .into_iter()
+            .chain(agent_names())
+            .map(|f| match f {
+                Filter::Regex(r) => Regex::new(&r).unwrap_or_else(|| panic!("{r}")),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let class = crate::presets::linux_class_paths(HardDenyClass::TrustHandoff).unwrap();
+        // Git's control files have patterns of their own.
+        let parts = [
+            "a",
+            ".claude",
+            ".codex",
+            "worktrees",
+            "worktree",
+            "worktreesx",
+            "xorktrees",
+            ".vscode",
+        ];
+        let mut paths: Vec<String> = vec![String::new()];
+        for _ in 0..4 {
+            let longer: Vec<String> = paths
+                .iter()
+                .flat_map(|p| parts.iter().map(move |c| format!("{p}/{c}")))
+                .collect();
+            for path in &longer {
+                assert_eq!(
+                    regexes.iter().any(|r| r.is_match(path.as_bytes())),
+                    class.named(path.as_bytes()).is_some(),
+                    "{path}"
+                );
+            }
+            paths = longer;
+        }
+        let named = |p: &'static str| class.named(p.as_bytes()).map(|end| &p[..end]);
+        assert_eq!(named("/r/.claude/worktrees/w/src/a.rs"), None);
+        assert_eq!(named("/r/.claude/worktrees/w"), None);
+        assert_eq!(named("/r/.claude/worktrees"), Some("/r/.claude"));
+        assert_eq!(named("/r/.claude/settings.json"), Some("/r/.claude"));
+        // opencode's default place needs no exception; `.opencode` has none.
+        let opencode = "/Users/u/.local/share/opencode/worktree/0a1b2c/w";
+        assert_eq!(named(opencode), None);
+        assert!(!regexes.iter().any(|r| r.is_match(opencode.as_bytes())));
+        assert_eq!(named("/r/.opencode/worktree/w"), Some("/r/.opencode"));
+        let inner = "/r/.claude/worktrees/w/.claude/settings.json";
+        assert_eq!(named(inner), Some("/r/.claude/worktrees/w/.claude"));
+        assert_eq!(named("/r/.git/hooks/pre-commit"), Some("/r/.git/hooks"));
+    }
 
     /// Grouped expressions match a path exactly when one of the single
     /// patterns does.

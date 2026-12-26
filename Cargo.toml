@@ -28,3 +28,7 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+# The matcher behind `explain` runs millions of times in its tests.
+[profile.dev.package.procage-policy]
+opt-level = 1

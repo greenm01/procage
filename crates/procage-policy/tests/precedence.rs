@@ -79,6 +79,10 @@ fn blocks_are_in_fixed_order_and_the_tier_is_last() {
         .flat_map(|&c| class_lines(c, &hard_deny_base()))
         .filter(|l| l.starts_with("(deny") && !l.ends_with(" (with no-report))"))
         .collect();
+    // What keeps the directories around a path in place depends on the policy.
+    let anchor = |l: &str| {
+        l.starts_with("(deny file-write-unlink ") || l.starts_with("(deny file-write-create ")
+    };
     for (name, policy) in macos_reference_policies() {
         let Ok(Plan::Seatbelt(plan)) = lower(&policy, Target::MacOs, &allow_all()) else {
             panic!("{name}: no Seatbelt plan");
@@ -109,12 +113,12 @@ fn blocks_are_in_fixed_order_and_the_tier_is_last() {
         // Every hard-deny line comes after every other deny.
         let first_hard = lines
             .iter()
-            .position(|l| hard.contains(*l) || l.starts_with("(deny file-write-unlink"))
+            .position(|l| hard.contains(*l) || anchor(l))
             .unwrap_or(lines.len());
         assert!(
             lines[first_hard..]
                 .iter()
-                .all(|l| hard.contains(*l) || l.starts_with("(deny file-write-unlink")),
+                .all(|l| hard.contains(*l) || anchor(l)),
             "{name}: a non-tier rule follows the hard-deny tier:\n{}",
             plan.profile
         );
@@ -161,7 +165,11 @@ fn protect_inside_a_writable_root_comes_after_the_allow() {
         .position(|l| *l == "(deny file-write* (subpath \"/work/.git\"))")
         .unwrap();
     assert!(allow < deny);
-    assert!(lines.contains(&"(deny file-write-unlink (path-ancestors \"/work/.git\"))"));
+    assert!(
+        lines.contains(
+            &"(deny file-write-create file-write-unlink (path-ancestors \"/work/.git\"))"
+        )
+    );
     assert!(lines.contains(&"(deny file-write-unlink (literal \"/work\"))"));
 }
 

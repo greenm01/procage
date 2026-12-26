@@ -329,6 +329,7 @@ syscalls! {
     Fork => "fork",
     Fsmount => "fsmount",
     Fsopen => "fsopen",
+    Fspick => "fspick",
     Ioctl => "ioctl",
     IoUringEnter => "io_uring_enter",
     IoUringRegister => "io_uring_register",
@@ -338,6 +339,7 @@ syscalls! {
     Kill => "kill",
     Listen => "listen",
     Mount => "mount",
+    MountSetattr => "mount_setattr",
     MoveMount => "move_mount",
     Msgctl => "msgctl",
     Msgget => "msgget",
@@ -345,12 +347,14 @@ syscalls! {
     Msgsnd => "msgsnd",
     Open => "open",
     OpenTree => "open_tree",
+    OpenTreeAttr => "open_tree_attr",
     Openat => "openat",
     Openat2 => "openat2",
     PerfEventOpen => "perf_event_open",
     PidfdGetfd => "pidfd_getfd",
     PidfdSendSignal => "pidfd_send_signal",
     PivotRoot => "pivot_root",
+    Prlimit64 => "prlimit64",
     ProcessVmReadv => "process_vm_readv",
     ProcessVmWritev => "process_vm_writev",
     Ptrace => "ptrace",
@@ -372,6 +376,7 @@ syscalls! {
     Shmdt => "shmdt",
     Shmget => "shmget",
     Socket => "socket",
+    Socketpair => "socketpair",
     Tgkill => "tgkill",
     Tkill => "tkill",
     Truncate => "truncate",
@@ -624,6 +629,10 @@ pub struct ClassPaths {
     pub home: Vec<String>,
     /// Names relative to any directory (matched under writable trees).
     pub anywhere: Vec<String>,
+    /// Directories inside an `anywhere` name whose entries are ordinary
+    /// directories, not the class's
+    /// ([`AGENT_WORKTREES`](crate::presets::AGENT_WORKTREES)).
+    pub worktrees: Vec<String>,
     /// Absolute paths.
     pub system: Vec<AbsPath>,
     /// Whether every `.git` directory under a writable tree is pinned.
@@ -631,6 +640,31 @@ pub struct ClassPaths {
 }
 
 impl ClassPaths {
+    /// The entry of an `anywhere` name that `path` is or lies inside, as the
+    /// length of its prefix of `path`: 8 for `/w/.idea/x`. An entry of
+    /// one of the `worktrees` directories is ordinary; the names inside it
+    /// are the class's again.
+    pub fn named(&self, path: &[u8]) -> Option<usize> {
+        // `path` at `at` (a slash) starts with `/name` as whole components.
+        let starts = |at: usize, name: &str| {
+            let end = at + 1 + name.len();
+            (path.get(at + 1..end) == Some(name.as_bytes())
+                && path.get(end).is_none_or(|&b| b == b'/'))
+            .then_some(end)
+        };
+        (0..path.len())
+            .filter(|&at| path[at] == b'/')
+            .find_map(|at| {
+                let end = self.anywhere.iter().find_map(|name| starts(at, name))?;
+                let ordinary = self
+                    .worktrees
+                    .iter()
+                    .filter_map(|dir| starts(at, dir))
+                    .any(|dir| path.len() > dir + 1);
+                (!ordinary).then_some(end)
+            })
+    }
+
     /// The patterns these paths stand for, with homes as `/home/*` and
     /// `/root`, for checking whether a rule can reach them.
     pub fn patterns(&self) -> Vec<String> {

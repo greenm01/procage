@@ -704,8 +704,10 @@ fn performed(
     Verdict::Answer(sys::perform(fd, call).map(|()| 0))
 }
 
-/// The most workers that perform a run's blocking connects at once.
-const MAX_WORKERS: usize = 512;
+/// The most connects of a run that wait at once. Each holds a descriptor and
+/// a thread of the caller's, which outlast a killed child until the kernel
+/// gives up: past this many, a connect fails with `EAGAIN`.
+const MAX_WORKERS: usize = 256;
 
 /// A connect, decided and confirmed pending, to perform: a blocking one,
 /// or a routed one (either kind), which writes `record` once connected and
@@ -727,9 +729,7 @@ struct Queue {
 }
 
 /// The workers of one run: started when a job finds no idle one, reused,
-/// at most [`MAX_WORKERS`]; a job past that waits for one. Each waiting
-/// job is a blocked thread of the child, so the child's own thread count
-/// bounds them first.
+/// at most [`MAX_WORKERS`].
 struct Workers {
     listener: Arc<OwnedFd>,
     state: Arc<(Mutex<Queue>, Condvar)>,
@@ -746,6 +746,11 @@ impl Workers {
     fn submit(&self, job: Job) {
         let (queue, wake) = &*self.state;
         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.jobs.len() >= q.idle && q.total + q.jobs.len() - q.idle >= MAX_WORKERS {
+            drop(q);
+            let _ = sys::answer(&self.listener, job.id, Err(libc::EAGAIN));
+            return;
+        }
         q.jobs.push_back(job);
         if q.jobs.len() > q.idle && q.total < MAX_WORKERS {
             let (listener, state) = (self.listener.clone(), self.state.clone());
@@ -799,6 +804,10 @@ fn work(listener: &OwnedFd, state: &(Mutex<Queue>, Condvar)) {
 }
 
 fn run(listener: &OwnedFd, job: Job) {
+    // The thread that asked is gone: nobody waits for this connection.
+    if !sys::notification_valid(listener, job.id) {
+        return;
+    }
     let connect = |addr: &[u8]| sys::perform(&job.fd, &sys::NetCall::Connect(addr));
     let connected = match (connect(&job.addr), &job.or) {
         (Err(libc::EADDRNOTAVAIL | libc::ENETUNREACH), Some(or)) => connect(or),

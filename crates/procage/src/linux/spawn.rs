@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use procage_policy::LinuxPlan;
 use procage_policy::linux::{AccessFs, Mount, RuleTarget};
 
-use super::classes::Cover;
+use super::classes::{Cover, Found};
 use super::sys::{self, ChildMount};
 use crate::{SpawnError, Step, Unsupported};
 
@@ -68,9 +68,7 @@ pub(super) fn writable(
         let Some((path, _)) = rule_path(&rule.target, grants)? else {
             continue;
         };
-        if path.is_dir() {
-            out.push(path);
-        }
+        out.push(path);
     }
     out.sort();
     out.dedup();
@@ -127,7 +125,8 @@ pub(super) fn ruleset(
             let files = [Some(&allowance.program), allowance.interpreter.as_ref()];
             for file in files.into_iter().flatten() {
                 if !hidden.iter().any(|h| file.starts_with(h)) {
-                    allow_path(&ruleset, file, rule.access, false)?;
+                    let opened = sys::open_path(&c_path(file)?);
+                    allow(&ruleset, file, opened, rule.access, false)?;
                 }
             }
             continue;
@@ -140,6 +139,10 @@ pub(super) fn ruleset(
         }
         let around: Vec<&PathBuf> = hidden.iter().filter(|h| h.starts_with(&path)).collect();
         if matches!(rule.target, RuleTarget::WriteFile(_)) {
+            if super::classes::names(&plan.classes, &path) && !path.exists() {
+                // A class denies this file: none is left behind for it.
+                continue;
+            }
             create_missing(&path)?;
         }
         if around.is_empty() {
@@ -188,16 +191,43 @@ fn create_missing(path: &Path) -> Result<(), SpawnError> {
     }
 }
 
-/// Adds a rule for `path` with `access` (file rights only on a file).
+/// Whether `path` is one of the kernel's own, whose links (`/proc/self`,
+/// `/dev/fd`) name something else for every process: they are followed at
+/// spawn. No child can plant a link there.
+fn magic(path: &Path) -> bool {
+    path.starts_with("/proc") || (path.starts_with("/dev") && !path.starts_with("/dev/shm"))
+}
+
+/// Adds a rule for `path` with `access`. The path was resolved when the cage
+/// was made (a grant when it was bound), so a link on the way was put there
+/// since, perhaps by another run, and is not followed.
 fn allow_path(
     ruleset: &OwnedFd,
     path: &Path,
     access: AccessFs,
     optional: bool,
 ) -> Result<(), SpawnError> {
-    let (fd, dir) = match sys::open_path(&c_path(path)?) {
+    let c = c_path(path)?;
+    let opened = if magic(path) {
+        sys::open_path(&c)
+    } else {
+        sys::open_direct(&c)
+    };
+    allow(ruleset, path, opened, access, optional)
+}
+
+/// Adds a rule for the object opened at `path` (file rights only on a file).
+/// An `optional` one that is missing, or a link now, gives nothing.
+fn allow(
+    ruleset: &OwnedFd,
+    path: &Path,
+    opened: Result<(OwnedFd, bool), i32>,
+    access: AccessFs,
+    optional: bool,
+) -> Result<(), SpawnError> {
+    let (fd, dir) = match opened {
         Ok(opened) => opened,
-        Err(libc::ENOENT) if optional => return Ok(()),
+        Err(libc::ENOENT | libc::ELOOP) if optional => return Ok(()),
         Err(e) => return Err(path_error(path, e)),
     };
     // Rights that only apply to directories are refused on a file.
@@ -379,10 +409,35 @@ fn hide(p: &Planned) -> Result<ChildMount, SpawnError> {
 /// refuses it.
 pub(super) type Declared = BTreeMap<PathBuf, sys::Identity>;
 
-/// Rewrites the plan's declared mount paths to their canonical form and
-/// records the object each names. A path that does not exist yet keeps its
+/// `path` with every link on it resolved, as far as it exists; a last name
+/// that is a dangling link stays as it is.
+pub(super) fn resolved(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => resolved(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Rewrites the plan's rule and declared mount paths to their canonical form
+/// and records the object each mount names. A path that does not exist yet keeps its
 /// spelling and has no identity: its spawns fail as before.
 pub(super) fn declare(plan: &mut LinuxPlan) -> Declared {
+    for rule in &mut plan.landlock.rules {
+        let (RuleTarget::Path(p) | RuleTarget::PathIfExists(p) | RuleTarget::WriteFile(p)) =
+            &mut rule.target
+        else {
+            continue;
+        };
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()));
+        if !magic(&path)
+            && let Ok(real) = procage_policy::AbsPath::new(resolved(&path).as_os_str().as_bytes())
+        {
+            *p = real;
+        }
+    }
     let mut declared = Declared::new();
     for m in &mut plan.mounts {
         let (Mount::ReadOnlyBind(p) | Mount::Mask(p) | Mount::Pin(p)) = m else {
@@ -428,23 +483,25 @@ pub(super) fn mounts(
 ) -> Result<Vec<ChildMount>, SpawnError> {
     let to_path =
         |p: &procage_policy::AbsPath| PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()));
-    let mut out: Vec<(usize, ChildMount)> = Vec::new();
+    // By depth, then strictest first: a path named twice (a hidden path that
+    // is a class's too) gets one mount.
+    let mut out: Vec<(usize, PathBuf, std::cmp::Reverse<Cover>, ChildMount)> = Vec::new();
     for m in &plan.mounts {
-        let (p, mount) = match m {
+        let (p, cover, mount) = match m {
             Mount::ReadOnlyBind(path) => {
                 let p = declared_at(&to_path(path), declared)?;
                 let m = read_only(&p);
-                (p, m)
+                (p, Cover::ReadOnly, m)
             }
             Mount::Mask(path) => {
                 let p = declared_at(&to_path(path), declared)?;
                 let m = hide(&p)?;
-                (p, m)
+                (p, Cover::Hide, m)
             }
             Mount::Pin(path) => {
                 let p = declared_at(&to_path(path), declared)?;
                 let m = pin(&p);
-                (p, m)
+                (p, Cover::Pin, m)
             }
             Mount::PrivateDevShm => {
                 let Ok(p) = planned(Path::new("/dev/shm")) else {
@@ -460,7 +517,7 @@ pub(super) fn mounts(
                     mode: c"1777".into(),
                     optional: None,
                 };
-                (p, m)
+                (p, Cover::Hide, m)
             }
             _ => {
                 return Err(SpawnError::Unsupported(Unsupported::Setting {
@@ -468,18 +525,25 @@ pub(super) fn mounts(
                 }));
             }
         };
-        out.push((depth(&p.path), mount));
+        out.push((depth(&p.path), p.path, std::cmp::Reverse(cover), mount));
     }
     // Covers come from the file system at spawn (class names, foreign
     // sockets): one whose file is removed before it is mounted, here or in
     // the child, has nothing left to cover and is skipped, as a file created
-    // after the spawn is never covered. A name the caller cannot reach (a
-    // root-only `/run/podman`) is skipped too: the child runs as the same
-    // user and holds no capability over the host's files, so it cannot
-    // reach it either. Each holds its object, so the child tells a removed
-    // file from a moved one.
+    // after the spawn is never covered. A name behind a directory another
+    // user closed (a root-only `/run/podman`) is skipped too: the child runs
+    // as the same user and holds no capability over the host's files, so it
+    // cannot reach it either. One behind a directory of the caller's own is
+    // not (see `classes::find`): that directory is hidden. Each holds its
+    // object, so the child tells a removed file from a moved one.
     for (path, cover) in covers {
-        let gone = |e: &SpawnError| matches!(e, SpawnError::Path { error, .. } if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::EACCES)));
+        let gone = |e: &SpawnError| matches!(e, SpawnError::Path { error, .. } if error.raw_os_error() == Some(libc::ENOENT));
+        let (path, cover) = match super::classes::find(path)? {
+            Found::Present => (path.clone(), *cover),
+            Found::Closed(dir) => (dir, Cover::Hide),
+            Found::Absent => continue,
+        };
+        let path = &path;
         let mut p = match planned(path) {
             Ok(p) => p,
             Err(e) if gone(&e) => continue,
@@ -487,7 +551,7 @@ pub(super) fn mounts(
         };
         let held = match sys::hold(&p.c) {
             Ok(fd) => fd,
-            Err(libc::ENOENT | libc::EACCES) => continue,
+            Err(libc::ENOENT) => continue,
             Err(e) => return Err(path_error(&p.path, e)),
         };
         // The object held is the one planned: the name may have passed to
@@ -508,20 +572,18 @@ pub(super) fn mounts(
                 *optional = Some(held);
             }
         }
-        out.push((depth(&p.path), mount));
+        out.push((depth(&p.path), p.path, std::cmp::Reverse(cover), mount));
     }
-    out.sort_by_key(|(d, _)| *d);
+    // Stable, so of two equal ones the policy's own, which must hold, stays.
+    out.sort_by(|a, b| (a.0, &a.1, a.2).cmp(&(b.0, &b.1, b.2)));
+    out.dedup_by(|later, kept| later.1 == kept.1);
     // A hidden directory (an empty tmpfs) shadows everything beneath it, so
     // a deeper cover under one is redundant: drop it, or the child would
     // find its path gone and could not tell the shadow from an attacker's
     // rename.
     let mut hidden: Vec<PathBuf> = Vec::new();
     let mut kept = Vec::new();
-    for (_, mount) in out {
-        let target = match &mount {
-            ChildMount::Bind { target, .. } | ChildMount::Tmpfs { target, .. } => target,
-        };
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(target.to_bytes()));
+    for (_, path, _, mount) in out {
         if hidden.iter().any(|h| path.starts_with(h) && path != *h) {
             continue;
         }

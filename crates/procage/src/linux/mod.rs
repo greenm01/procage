@@ -488,7 +488,10 @@ impl Cage {
             )),
             None => None,
         };
-        classes::home_gaps(&mut plan, &rules, &homes, &options.lower, target)?;
+        // A rule reaches a home by its spelling or through a link.
+        let mut reached = rules.clone();
+        reached.extend(rules.iter().map(|(p, w)| (spawn::resolved(p), *w)));
+        classes::home_gaps(&mut plan, &reached, &homes, &options.lower, target)?;
         proc_links(&mut plan, &rules, &options.lower.allow_degrade, target)?;
         let runtime = services::runtime_dirs(&options.runtime_dirs);
         if !plan.service_sockets.is_empty() {
@@ -821,7 +824,10 @@ impl Cage {
         let (dropped, removal, proc, mounts, pty, introduced, installed) =
             self.prepare(command, args, session, entrance, notify, bridge)?;
         // The link check is the last step before the fork.
-        let run_audit = self.audit.before_spawn().map_err(SpawnError::HardLinks)?;
+        let run_audit = self
+            .audit
+            .before_spawn(&args.grants)
+            .map_err(SpawnError::HardLinks)?;
         let names = args.grants.iter().map(|(n, _)| n.clone()).collect();
         Ok(Launch {
             pending,
@@ -1136,7 +1142,7 @@ impl Cage {
             )]);
         }
         match self.prepare(command, args, session, None, None, None) {
-            Ok((.., mounts, _, _, _installed)) => match self.audit.before_spawn() {
+            Ok((.., mounts, _, _, _installed)) => match self.audit.before_spawn(&args.grants) {
                 Ok(_) => mounts.decode(command.exec()),
                 Err(found) => SpawnError::HardLinks(found),
             },
@@ -1205,7 +1211,7 @@ impl Cage {
             &self.plan,
             &bound,
             pty.as_ref().map(crate::Pty::device),
-            &self.hidden_piecewise(),
+            &self.hidden_piecewise()?,
             self.walk_limit,
             allowance.as_ref(),
         )?;
@@ -1223,6 +1229,20 @@ impl Cage {
                     covers.extend(self.socket_masks(&covers)?);
                 }
                 covers.extend(service_covers);
+                // What the policy itself protects or hides, and every hidden
+                // path, keeps its place.
+                let fixed: Vec<PathBuf> = self
+                    .declared
+                    .keys()
+                    .chain(
+                        covers
+                            .iter()
+                            .filter(|(_, c)| *c == classes::Cover::Hide)
+                            .map(|(p, _)| p),
+                    )
+                    .cloned()
+                    .collect();
+                covers.extend(classes::anchors(&fixed, &writable));
                 covers.sort();
                 covers.dedup();
                 let (uid, gid) = sys::ids();
@@ -1283,10 +1303,13 @@ impl Cage {
 
     /// The paths kept out piecewise on tier T2: hidden rules, and the
     /// existing paths of the hidden classes in force.
-    fn hidden_piecewise(&self) -> Vec<PathBuf> {
+    /// A path that is, or lies behind, a link is kept out under its own name
+    /// and its target's, and one behind a closed directory of the caller's
+    /// with that directory.
+    fn hidden_piecewise(&self) -> Result<Vec<PathBuf>, SpawnError> {
         use std::os::unix::ffi::OsStrExt;
         if self.plan.namespaces.is_some() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let to_path =
             |p: &procage_policy::AbsPath| PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()));
@@ -1297,10 +1320,20 @@ impl Cage {
             }
             out.extend(class.system.iter().map(to_path));
         }
-        out.retain(|p| std::fs::symlink_metadata(p).is_ok());
-        out.sort();
-        out.dedup();
-        out
+        let mut hidden = Vec::new();
+        for path in out {
+            match classes::find(&path)? {
+                classes::Found::Present => {
+                    hidden.extend(std::fs::canonicalize(&path));
+                    hidden.push(path);
+                }
+                classes::Found::Closed(dir) => hidden.push(spawn::resolved(&dir)),
+                classes::Found::Absent => {}
+            }
+        }
+        hidden.sort();
+        hidden.dedup();
+        Ok(hidden)
     }
 
     /// Looks for the socket classes' sockets again for this spawn: covers on
@@ -2252,38 +2285,8 @@ fn cage_audit(
     let exempt = crate::audit::exemptions(&options.link_exempt, |p| std::fs::canonicalize(p).ok())
         .map_err(|setting| CageError::Unsupported(Unsupported::Setting { setting }))?;
     let targets = crate::audit::Targets::new(policy, class_paths, sys::ids().0).exempting(exempt);
-    let handoff = options.handoff_audit.then(|| {
-        let trees = policy
-            .fs
-            .iter()
-            .filter(|r| r.access == procage_policy::Access::Write)
-            .filter_map(|r| match &r.target {
-                procage_policy::FsTarget::Subpath(p) => Some(to_path(p)),
-                _ => None,
-            })
-            .collect();
-        let home = homes
-            .iter()
-            .flat_map(|h| {
-                procage_policy::presets::HANDOFF_HOME
-                    .iter()
-                    .map(move |r| h.join(r))
-            })
-            .collect();
-        (
-            trees,
-            procage_policy::presets::HANDOFF_ANYWHERE
-                .iter()
-                .map(|n| n.to_string())
-                .collect(),
-            home,
-        )
-    });
     Ok(crate::audit::CageAudit::new(
-        options.link_audit,
-        targets,
-        handoff,
-        options.walk_limit,
+        policy, options, targets, homes,
     ))
 }
 

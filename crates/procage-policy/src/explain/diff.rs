@@ -37,6 +37,8 @@ pub enum PathSet {
     Regex(String),
     /// This path and every directory above it.
     Ancestors(Vec<u8>),
+    /// The paths in every one of these.
+    All(Vec<PathSet>),
     /// The path bound to a grant, and everything below it.
     Grant(GrantName),
     /// The paths of a hard-deny class.
@@ -55,6 +57,7 @@ impl PathSet {
             Filter::Subpath(v) => PathSet::Subpath(v.clone()),
             Filter::Regex(r) | Filter::FileRegex(r) => PathSet::Regex(r.clone()),
             Filter::PathAncestors(v) => PathSet::Ancestors(v.clone()),
+            Filter::All(all) => PathSet::All(all.iter().map(PathSet::of).collect()),
             Filter::Extension(class) => match class
                 .strip_prefix("procage.")
                 .and_then(|n| GrantName::new(n).ok())
@@ -74,15 +77,14 @@ impl PathSet {
             PathSet::Literal(v) => path == v.as_slice(),
             PathSet::Subpath(v) => sub(path, v),
             PathSet::Ancestors(v) => sub(v, path),
+            PathSet::All(all) => all.iter().all(|s| s.contains(path, context)),
             PathSet::Regex(r) => Matcher::of(&Filter::Regex(r.clone()))
                 .matches(path, 0, context)
                 .unwrap_or(true),
             PathSet::Grant(name) => context
                 .grant(name.as_str())
                 .is_none_or(|g| sub(path, g.as_bytes())),
-            PathSet::Glob(g) => {
-                super::regex::Regex::new(&g.to_sbpl_regex()).is_none_or(|r| r.is_match(path))
-            }
+            PathSet::Glob(g) => g.matches(path),
             PathSet::Every | PathSet::Class(_) | PathSet::Other(_) => true,
         }
     }

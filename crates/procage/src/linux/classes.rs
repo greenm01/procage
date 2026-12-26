@@ -43,8 +43,9 @@ pub(crate) fn homes(extra: &[PathBuf]) -> Vec<PathBuf> {
         out.extend(
             entries
                 .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path()),
+                .map(|e| e.path())
+                // A home may be a link to where it is kept.
+                .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_dir())),
         );
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
@@ -166,14 +167,122 @@ pub(crate) fn grant_reaches(
     })
 }
 
-/// Whether `path` exists, following links (a dangling link is skipped: no
-/// mount can cover it, and its target does not exist yet).
-fn exists(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok()
+/// What is at a path, following links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// Something is.
+    Present,
+    /// Nothing is, or nothing the child could ever reach: a dangling link
+    /// (no mount can cover it, and its target does not exist yet), or a
+    /// directory on the way that another user closed.
+    Absent,
+    /// A directory of the caller's own on the way cannot be searched. The
+    /// child runs as its owner and can open it again, so it is no proof of
+    /// absence: the directory itself is kept out.
+    Closed(PathBuf),
+}
+
+/// Looks for `path`, telling "not there" from "cannot look".
+pub(crate) fn find(path: &Path) -> Result<Found, SpawnError> {
+    use std::io::ErrorKind;
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(Found::Present),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            Ok(match closed_on(path, &mut { MAX_LINKS }) {
+                Some(dir) if owned(&dir) => Found::Closed(dir),
+                _ => Found::Absent,
+            })
+        }
+        Err(e)
+            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            Ok(Found::Absent)
+        }
+        Err(error) => Err(SpawnError::Path {
+            path: path.to_path_buf(),
+            error,
+        }),
+    }
+}
+
+/// The links the kernel follows in one path.
+const MAX_LINKS: usize = 40;
+
+/// Whether the caller owns `dir`, and so may change its mode.
+fn owned(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.uid() == super::sys::ids().0)
+}
+
+/// The first directory on the way to `path`, links followed, that cannot be
+/// searched.
+fn closed_on(path: &Path, links: &mut usize) -> Option<PathBuf> {
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let mut at = PathBuf::from("/");
+    let mut rest = path.components();
+    while let Some(component) = rest.next() {
+        let dir = at.clone();
+        at.push(component);
+        match std::fs::symlink_metadata(&at) {
+            Err(e) if denied(&e) => return Some(dir),
+            Err(_) => return None,
+            Ok(m) if m.file_type().is_symlink() => {
+                *links = links.checked_sub(1)?;
+                let target = std::fs::read_link(&at).ok()?;
+                return closed_on(&dir.join(target).join(rest.as_path()), links);
+            }
+            Ok(_) => {}
+        }
+    }
+    None
+}
+
+/// Adds `cover` on `path` when something is there, or hides the closed
+/// directory that keeps the caller from looking.
+fn cover_found(
+    path: PathBuf,
+    cover: Cover,
+    out: &mut Vec<(PathBuf, Cover)>,
+) -> Result<(), SpawnError> {
+    match find(&path)? {
+        Found::Present => out.push((path, cover)),
+        Found::Closed(dir) => out.push((dir, Cover::Hide)),
+        Found::Absent => {}
+    }
+    Ok(())
+}
+
+/// Pins for every directory between a writable path and one of `targets`,
+/// as the parent resolves them now. Only a mountpoint itself cannot be
+/// renamed: without them the child moves a directory above the target away
+/// and makes the path anew.
+pub(crate) fn anchors(targets: &[PathBuf], writable: &[PathBuf]) -> Vec<(PathBuf, Cover)> {
+    let mut out: Vec<(PathBuf, Cover)> = targets
+        .iter()
+        .filter_map(|t| std::fs::canonicalize(t).ok())
+        .flat_map(|t| t.ancestors().skip(1).map(PathBuf::from).collect::<Vec<_>>())
+        .filter(|a| writable.iter().any(|w| a.starts_with(w) && a != w))
+        .map(|a| (a, Cover::Pin))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether a write rule on `path` names a file a class in force keeps
+/// read-only: nothing is to be created for it.
+pub(crate) fn names(classes: &[ClassPaths], path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    classes
+        .iter()
+        .any(|class| class.named(bytes).is_some() || (class.pin_git && git_place(path).1.is_some()))
 }
 
 /// The T1 mounts for `classes`: home paths in every home, system paths, and
-/// the names and `.git` directories found under the `writable` trees.
+/// the names and `.git` directories found under the `writable` paths, or
+/// that a writable path is or lies inside.
 ///
 /// The walk never follows symbolic links and visits at most `limit`
 /// entries in all; a matched entry that is a link is mounted through,
@@ -188,6 +297,14 @@ pub(crate) fn t1_covers(
     let mut names: Vec<(&str, Cover)> = Vec::new();
     let mut pin_git = false;
     for class in classes {
+        for root in writable {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = root.as_os_str().as_bytes();
+            if let Some(end) = class.named(bytes) {
+                let entry = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]));
+                out.push((entry, Cover::ReadOnly));
+            }
+        }
         let cover = if class.hide {
             Cover::Hide
         } else {
@@ -195,25 +312,34 @@ pub(crate) fn t1_covers(
         };
         for home in homes {
             for rel in &class.home {
-                let p = home.join(rel);
-                if exists(&p) {
-                    out.push((p, cover));
-                }
+                cover_found(home.join(rel), cover, &mut out)?;
             }
         }
         for p in &class.system {
-            let p = PathBuf::from(p.to_str().unwrap_or("/"));
-            if exists(&p) {
-                out.push((p, cover));
-            }
+            use std::os::unix::ffi::OsStrExt;
+            let p = PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()));
+            cover_found(p, cover, &mut out)?;
         }
         names.extend(class.anywhere.iter().map(|n| (n.as_str(), cover)));
         pin_git |= class.pin_git;
     }
+    // The homes' and the system's paths have one place each, so what lies
+    // above them is kept in place. A name in any directory has none: the
+    // child can always make another directory and the name in it.
+    let fixed: Vec<PathBuf> = out.iter().map(|(p, _)| p.clone()).collect();
+    out.extend(anchors(&fixed, writable));
     if !names.is_empty() || pin_git {
         let mut visited = 0usize;
         for root in writable {
-            walk(root, &names, pin_git, limit, &mut visited, &mut out)?;
+            let mut place = Place::Tree;
+            if pin_git {
+                let (at, control) = git_place(root);
+                place = at;
+                out.extend(control.map(|path| (path, Cover::ReadOnly)));
+            }
+            if root.is_dir() {
+                walk(root, place, &names, pin_git, limit, &mut visited, &mut out)?;
+            }
         }
     }
     out.sort();
@@ -240,8 +366,36 @@ fn has_head(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file())
 }
 
+/// Where a writable `root` itself lies in git's structure, and the control
+/// file or `.git` file it is or lies inside, which stays read-only.
+fn git_place(root: &Path) -> (Place, Option<PathBuf>) {
+    let mut place = Place::Tree;
+    let mut at = PathBuf::new();
+    for component in root.components() {
+        at.push(component);
+        let name = component.as_os_str().to_str().unwrap_or("");
+        place = match place {
+            Place::Tree if name == ".git" => {
+                if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_file()) {
+                    return (Place::Data, Some(at));
+                }
+                Place::Git
+            }
+            Place::Git if procage_policy::presets::GIT_CONTROL_NAMES.contains(&name) => {
+                return (Place::Data, Some(at));
+            }
+            Place::Git if matches!(name, "modules" | "worktrees") => Place::Holder,
+            Place::Git => Place::Data,
+            Place::Holder if has_head(&at) => Place::Git,
+            other => other,
+        };
+    }
+    (place, None)
+}
+
 fn walk(
     root: &Path,
+    place: Place,
     names: &[(&str, Cover)],
     pin_git: bool,
     limit: usize,
@@ -252,10 +406,21 @@ fn walk(
         root: root.to_path_buf(),
         limit,
     };
-    let mut stack = vec![(root.to_path_buf(), Place::Tree)];
+    let mut stack = vec![(root.to_path_buf(), place)];
     while let Some((dir, place)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // What it holds is unknown, and its owner can open it again.
+                match find(&dir)? {
+                    Found::Closed(above) => out.push((above, Cover::Hide)),
+                    Found::Present if owned(&dir) => out.push((dir, Cover::Hide)),
+                    Found::Present | Found::Absent => {}
+                }
+                continue;
+            }
+            Err(error) => return Err(SpawnError::Path { path: dir, error }),
         };
         for entry in entries.flatten() {
             *visited += 1;
@@ -263,14 +428,26 @@ fn walk(
                 return Err(too_big());
             }
             let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+            // A name that is not UTF-8 is no class's, but is entered.
+            let name = name.to_str().unwrap_or("");
             let path = entry.path();
             for &(n, cover) in names {
                 let first = n.split('/').next().unwrap_or(n);
                 if first == name {
                     let candidate = dir.join(n);
-                    if exists(&candidate) {
-                        out.push((candidate, cover));
+                    let found = out.len();
+                    cover_found(candidate, cover, out)?;
+                    // `.cargo` in `.cargo/config.toml`: the rest of the name
+                    // is only as fixed as its first directories.
+                    if found < out.len() && !n.starts_with(".git/") {
+                        let mut at = dir.clone();
+                        let mut parts = n.split('/').peekable();
+                        while let Some(part) = parts.next()
+                            && parts.peek().is_some()
+                        {
+                            at.push(part);
+                            out.push((at.clone(), Cover::Pin));
+                        }
                     }
                 }
             }
@@ -424,6 +601,55 @@ mod tests {
             Err(SpawnError::Walk { limit: 3, .. })
         ));
         let _ = std::fs::remove_dir_all(home);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    /// A write rule on a class's own path, or inside it, does not lift the
+    /// class; an agent's worktree is an ordinary workspace.
+    #[test]
+    fn a_writable_path_that_is_the_classs_own_is_covered() {
+        let ws = scratch("own");
+        for dir in [
+            ".vscode/x",
+            ".git/hooks",
+            ".git/modules/lib/refs",
+            ".claude/worktrees/w",
+        ] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+        }
+        for file in [
+            ".envrc",
+            ".git/modules/lib/HEAD",
+            ".git/modules/lib/config",
+            ".git/config.worktree",
+        ] {
+            std::fs::write(ws.join(file), "").unwrap();
+        }
+        let classes = [linux_class_paths(HardDenyClass::TrustHandoff).unwrap()];
+        for (root, cover) in [
+            (".envrc", Some(".envrc")),
+            (".vscode", Some(".vscode")),
+            (".vscode/x", Some(".vscode")),
+            (".git/hooks", Some(".git/hooks")),
+            (".git/config.worktree", Some(".git/config.worktree")),
+            (".git/modules/lib/config", Some(".git/modules/lib/config")),
+            (".git/modules/lib", Some(".git/modules/lib/config")),
+            (".git/modules/lib/refs", None),
+            (".claude/worktrees/w", None),
+            (".claude", Some(".claude")),
+        ] {
+            let covers = t1_covers(&classes, &[], &[ws.join(root)], 1000).unwrap();
+            let found: Vec<_> = covers.iter().map(|(p, _)| p.clone()).collect();
+            match cover {
+                Some(c) => assert!(
+                    covers.contains(&(ws.join(c), Cover::ReadOnly)),
+                    "{root}: {found:?}"
+                ),
+                None => assert!(covers.is_empty(), "{root}: {found:?}"),
+            }
+        }
+        assert!(names(&classes, &ws.join("sub/.envrc")));
+        assert!(!names(&classes, &ws.join("sub/main.rs")));
         let _ = std::fs::remove_dir_all(ws);
     }
 

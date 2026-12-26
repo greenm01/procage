@@ -28,8 +28,8 @@ policy.waive.insert(HardDenyClass::TrustHandoff);
 | `fcntl-modify` | `fcntl` commands that modify a file through a read-only descriptor | macOS |
 | `privilege` | setuid and setgid writes and execution; on Linux `no_new_privs`, always set | macOS, Linux |
 | `service-handoff` | Handing work to unsandboxed services: Launch Services, Apple events, the pasteboard, XPC service lookups (macOS); the D-Bus buses and the systemd service managers' sockets, so no `systemd-run --user` (Linux) | macOS, Linux |
-| `process-access` | Other processes' task ports, information, arguments and environment (`kern.procargs*` sysctls), and signals to them; the run's own processes stay readable. On Linux `ptrace`, `process_vm_*`, `pidfd_getfd`, `kcmp` | macOS, Linux |
-| `rename-anchors` | Renaming a writable root or an ancestor of a protected or hidden path | macOS, Linux |
+| `process-access` | Other processes' task ports, information, arguments and environment (`kern.procargs*` sysctls), and signals to them; the run's own processes stay readable. On Linux `ptrace`, `process_vm_*`, `pidfd_getfd`, `kcmp`, and `prlimit` on another process | macOS, Linux |
+| `rename-anchors` | Renaming a writable root or a directory above a protected or hidden path, away or, on macOS, into place | macOS, Linux |
 | `terminal-injection` | Pushing keystrokes into a terminal (`TIOCSTI`, `TIOCLINUX`) | macOS, Linux |
 | `kernel-surface` | io_uring, `bpf`, `perf_event_open`, `userfaultfd`, keyrings | Linux |
 | `namespaces` | Creating or entering namespaces, mount system calls | Linux |
@@ -48,10 +48,16 @@ On Linux, other processes' `/proc` entries are not a class: the base grants no `
 `secrets`, `trust-handoff` and `persistence` are lists of paths, case-folded on macOS:
 
 - **secrets**, in every home: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.netrc`, `.git-credentials`, `.pypirc`, `.docker/config.json`, `.cargo/credentials.toml`, `.config/gcloud`, `.config/gh`; on macOS also the Keychains, browser profiles, Cookies, Mail, Messages and Safari; on Linux also browser profiles, `.local/share/keyrings` and `.password-store`.
-- **trust-handoff**, in any directory: `.git/hooks`, `.git/config`, `.gitmodules`, `.gitconfig`, shell startup files (`.bashrc`, `.zshrc`, `.profile`, …), `.envrc`, `.npmrc`, `.cargo/config.toml`, editor and agent directories (`.vscode`, `.idea`, `.cursor`, `.claude`, `.codex`, `.mcp.json`) and the entries in the table below; in every home: `.cargo/bin`, `.local/bin`, `.ssh/config` and the home entries below. Objects, refs, the index, logs, `HEAD` and the working tree stay writable.
+- **trust-handoff**, in any directory: `.git/hooks`, `.git/config`, `.gitmodules`, `.gitconfig`, shell startup files (`.bashrc`, `.zshrc`, `.profile`, …), `.envrc`, `.npmrc`, `.cargo/config.toml`, editor and agent directories (`.vscode`, `.idea`, `.cursor`, `.claude`, `.codex`, `.mcp.json`) and the entries in the table below; in every home: `.cargo/bin`, `.local/bin`, `.ssh/config` and the home entries below. Objects, refs, the index, logs, `HEAD` and the working tree stay writable, and so do agents' worktrees (below).
 - **persistence**: `Library/LaunchAgents` and `Library/LaunchDaemons` in every home and system-wide, and login items (macOS); `.config/autostart`, systemd user units, `/etc/systemd/system`, `/etc/cron.d`, `/var/spool/cron` and `/etc/xdg/autostart` (Linux).
 
 On macOS homes are the directories under `/Users`; on Linux `/root`, every directory under `/home`, `$HOME`, and any you add with `procage::linux::CageOptionsExt::with_home`. The authoritative lists are the constants in `procage_policy::presets`.
+
+An entry that is a symbolic link (`~/.ssh` or `~/.zshrc` kept in a dotfiles directory) is denied where it leads. On macOS a trust-handoff name of the "any directory" list is followed in the homes and at the top of each writable tree, not deeper.
+
+### Agent worktrees
+
+Agents check out branches inside their own directory: Claude Code in `.claude/worktrees/<name>`, Codex in `.codex/worktrees`, Cursor in `~/.cursor/worktrees`. Such a checkout is a workspace like any other: a policy can make it writable without waiving `trust-handoff`. The names inside it (`.git`, `.vscode`, …) stay denied, and so does the rest of the agent's directory. opencode keeps its worktrees in `~/.local/share/opencode/worktree`, outside every class; if you point `worktree.directory` inside `.opencode`, they are denied.
 
 ### Trust-handoff entries
 
@@ -107,6 +113,8 @@ Landlock cannot deny inside a tree it allows:
 
 - Where **no rule** can reach a class's paths, Landlock's default deny enforces the class exactly.
 - Where one can, **tier T1** masks the paths that exist at spawn (trust-handoff and persistence paths read-only, secrets unreadable) and pins every existing `.git` under writable trees. Paths created later are not covered: an approximation, accepted with `LowerOptions::accept_spawn_snapshot()`.
+- When a program outside the sandbox replaces a covered file during the run (an editor's atomic save, `git config`), the kernel drops the mask. The run's first process puts it back at once, or ends the run if it cannot. Runs without a PID namespace (`Signals::SameUser`, `Cage::exec`) have no such process: do not change masked files during them.
+- Directories between a writable tree and a masked home or system path cannot be renamed, so moving such a directory fails with `EBUSY` or `EXDEV`.
 - On tier T1 the git structure is covered too: every `.git` directory under a writable tree, its `modules` and `worktrees` directories and the git directories below them are pinned, and their control files are read-only. A `.git` symbolic link cannot be covered by a mount (it is followed); the [handoff audit](@/docs/audits.md) reports its change.
 - **Tier T2** refuses a policy whose write rule reaches a class, unless the class is waived. Every writable tree reaches `trust-handoff` (a `.git` may appear anywhere), and a write rule on `~/.config` reaches its home entries. Secrets reached only by read rules are hidden by granting the trees around them entry by entry (accepted the same way). A grant bound to a path that reaches a class path is refused at spawn.
 

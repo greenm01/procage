@@ -8,7 +8,6 @@
 
 use core::fmt;
 
-use crate::explain::regex::Regex;
 use crate::path::AbsPath;
 use crate::policy::{Access, FsRule, FsTarget, HardDenyClass, Policy, Signals};
 
@@ -113,9 +112,7 @@ pub fn covers(rule: &FsRule, path: &AbsPath) -> bool {
     match &rule.target {
         FsTarget::Literal(p) => p == path,
         FsTarget::Subpath(p) => path.starts_with_path(p),
-        FsTarget::Glob(g) => {
-            Regex::new(&g.to_sbpl_regex()).is_some_and(|re| re.is_match(path.as_bytes()))
-        }
+        FsTarget::Glob(g) => g.matches(path.as_bytes()),
     }
 }
 

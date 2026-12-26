@@ -50,7 +50,7 @@ use std::fmt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use procage_policy::linux::may_overlap;
+use procage_policy::linux::ClassPaths;
 
 /// What the link check does with a protected file that has another name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -189,7 +189,7 @@ const SKIPPED: &[&str] = &[
 ];
 
 /// The class paths to examine: each entry of `rels` in every home, except
-/// [`SKIPPED`], and `system`; only those that exist.
+/// [`SKIPPED`], and `system`, whether or not they exist yet.
 pub(crate) fn class_paths(
     homes: &[PathBuf],
     rels: &[&str],
@@ -204,11 +204,21 @@ pub(crate) fn class_paths(
                 .map(move |r| h.join(r))
         })
         .chain(system.iter().cloned())
-        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        // Where a link leads: the walk itself follows none.
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
         .collect();
     out.sort();
     out.dedup();
     out.into_iter().map(|p| (p, hidden)).collect()
+}
+
+/// The directory every path `glob` matches lies in: its components before
+/// the first with a wildcard (or an escape).
+fn glob_root(glob: &procage_policy::Glob) -> PathBuf {
+    let fixed = glob.as_str().split('/').skip(1);
+    let mut root = PathBuf::from("/");
+    root.extend(fixed.take_while(|c| !c.contains(['*', '?', '\\'])));
+    root
 }
 
 /// What the link check examines, built once per cage.
@@ -221,8 +231,7 @@ pub(crate) struct Targets {
     /// The class paths: every file below, except in cache directories.
     classes: Vec<(PathBuf, bool)>,
     /// Protect and hide globs: the fixed prefix to walk and the pattern.
-    /// Matching is conservative: a file that may match counts.
-    globs: Vec<(PathBuf, String, bool)>,
+    globs: Vec<(PathBuf, procage_policy::Glob, bool)>,
     /// The caller's uid: a directory another user owns that the caller
     /// cannot search is skipped (see [`walk_skipping`]).
     caller: Option<u32>,
@@ -255,19 +264,7 @@ impl Targets {
                 FsTarget::Literal(p) => t.literal.push((to_path(p.as_bytes()), hidden)),
                 FsTarget::Subpath(p) => t.trees.push((to_path(p.as_bytes()), hidden)),
                 FsTarget::Glob(g) => {
-                    let source = g.as_str();
-                    let prefix: Vec<&str> = source
-                        .split('/')
-                        .take_while(|c| !c.contains(['*', '?', '[', '{', '\\']))
-                        .collect();
-                    let prefix = prefix.join("/");
-                    let prefix = if prefix.is_empty() {
-                        "/".into()
-                    } else {
-                        prefix
-                    };
-                    t.globs
-                        .push((PathBuf::from(prefix), source.to_string(), hidden));
+                    t.globs.push((glob_root(g), g.clone(), hidden));
                 }
                 // The lowering refuses a target it does not know first.
                 _ => {}
@@ -378,15 +375,14 @@ pub(crate) fn links_with(targets: &Targets, limit: usize, list: &mut List<'_>) -
                 if skip(path) {
                     return;
                 }
-                match glob_match(pattern, path) {
-                    Some(true) => note(&mut seen, path, m, *hidden),
-                    // Classes and alternatives are matched conservatively: the
-                    // file is examined, but its name never counts as accounted
-                    // for, so an over-matched alias cannot hide a finding.
-                    None if may_overlap(pattern, path.as_os_str().as_encoded_bytes()) => {
-                        note_unaccounted(&mut seen, path, m)
-                    }
-                    _ => {}
+                let bytes = path.as_os_str().as_encoded_bytes();
+                if pattern.matches(bytes) {
+                    note(&mut seen, path, m, *hidden);
+                } else if pattern.matches_folded(bytes) {
+                    // Seatbelt matches it, Landlock's mounts would not: the
+                    // file is examined, but the name never counts as
+                    // accounted for.
+                    note_unaccounted(&mut seen, path, m);
                 }
             },
             &skip,
@@ -416,45 +412,6 @@ pub(crate) fn links_with(targets: &Targets, limit: usize, list: &mut List<'_>) -
 /// count, and every name seen among the targets with whether its target is
 /// hidden (a hidden name wins over a protected one for the same path).
 type Names = BTreeMap<(u64, u64), (PathBuf, u64, BTreeMap<PathBuf, bool>)>;
-
-/// Whether `path` matches the glob `pattern` (`*` and `?` within a
-/// component, `**` across components, `\` escapes); `None` when the
-/// pattern uses classes or alternatives (`[…]`, `{…}`), which this does not
-/// decide.
-fn glob_match(pattern: &str, path: &Path) -> Option<bool> {
-    if pattern.contains(['[', '{']) {
-        return None;
-    }
-    fn component(p: &[u8], s: &[u8]) -> bool {
-        match (p.first(), s.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => component(&p[1..], s) || (!s.is_empty() && component(p, &s[1..])),
-            (Some(b'?'), Some(_)) => component(&p[1..], &s[1..]),
-            (Some(b'\\'), Some(c)) if p.get(1) == Some(c) => component(&p[2..], &s[1..]),
-            (Some(a), Some(b)) if a == b && *a != b'\\' => component(&p[1..], &s[1..]),
-            _ => false,
-        }
-    }
-    fn go(p: &[&[u8]], s: &[&[u8]]) -> bool {
-        match p.first() {
-            None => s.is_empty(),
-            Some(&b"**") => go(&p[1..], s) || (!s.is_empty() && go(p, &s[1..])),
-            Some(c) => !s.is_empty() && component(c, s[0]) && go(&p[1..], &s[1..]),
-        }
-    }
-    let p: Vec<&[u8]> = pattern
-        .as_bytes()
-        .split(|b| *b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
-    let s: Vec<&[u8]> = path
-        .as_os_str()
-        .as_encoded_bytes()
-        .split(|b| *b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
-    Some(go(&p, &s))
-}
 
 fn note_unaccounted(seen: &mut Names, path: &Path, m: &Meta) {
     if m.kind == Kind::File && m.links > 1 {
@@ -563,8 +520,13 @@ fn walk_links(
     skip: &dyn Fn(&Path) -> bool,
     list: &mut List<'_>,
 ) {
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return;
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            r.complete &= behind_another_user(root, caller);
+            return;
+        }
     };
     let meta = Meta::from(&meta);
     let dev = meta.dev;
@@ -581,8 +543,11 @@ fn walk_links(
         }
         let entries = match list(&path, dev) {
             Ok(Some(entries)) => entries,
-            // A mount point: not this device's.
-            Ok(None) => continue,
+            // A mount point: not this device's, and not examined.
+            Ok(None) => {
+                r.complete = false;
+                continue;
+            }
             Err(_) => {
                 let closed = caller.is_some_and(|uid| {
                     meta.uid != uid
@@ -604,15 +569,20 @@ fn walk_links(
     }
 }
 
-/// Walks `root` (not following links, not leaving its device), calling
-/// `each` for every entry; marks `r` incomplete past `limit` or on an
-/// unreadable entry. A missing root is nothing to walk.
-///
-/// With `caller`, a directory another user owns that the caller cannot
-/// search is skipped, not incomplete (such as `/var/spool/cron/crontabs`):
-/// the caller cannot have named its entries to link them, and the child,
-/// running as the caller, cannot reach them. A directory the caller owns
-/// stays incomplete: its mode is the caller's to change.
+/// Whether `path` lies in a directory another user owns and closed to the
+/// caller: the caller cannot have named its entries to link them, and the
+/// child, running as the caller, cannot reach them.
+fn behind_another_user(path: &Path, caller: Option<u32>) -> bool {
+    path.ancestors().skip(1).find_map(|dir| {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        Some(caller.is_some_and(|uid| meta.uid() != uid))
+    }) == Some(true)
+}
+
+/// Walks `root` (not following links), calling `each` for every entry;
+/// marks `r` incomplete past `limit` or on an unreadable entry. A missing
+/// root, or one [`behind_another_user`], is nothing to walk. Mounted volumes are entered: the child writes
+/// there too.
 fn walk(
     root: &Path,
     limit: usize,
@@ -620,23 +590,14 @@ fn walk(
     r: &mut LinkResult,
     each: &mut dyn FnMut(&Path, &std::fs::Metadata, &mut LinkResult),
 ) {
-    walk_skipping(root, limit, caller, r, each, &|_| false);
-}
-
-/// [`walk`], not descending into directories below `root` that `skip`
-/// names.
-fn walk_skipping(
-    root: &Path,
-    limit: usize,
-    caller: Option<u32>,
-    r: &mut LinkResult,
-    each: &mut dyn FnMut(&Path, &std::fs::Metadata, &mut LinkResult),
-    skip: &dyn Fn(&Path) -> bool,
-) {
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
-        return;
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            r.complete &= behind_another_user(root, caller);
+            return;
+        }
     };
-    let dev = meta.dev();
     let mut stack = vec![(root.to_path_buf(), meta)];
     while let Some((path, meta)) = stack.pop() {
         if r.visited >= limit {
@@ -645,18 +606,11 @@ fn walk_skipping(
         }
         r.visited += 1;
         each(&path, &meta, r);
-        if !meta.file_type().is_dir() || meta.dev() != dev || (path != root && skip(&path)) {
+        if !meta.file_type().is_dir() {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&path) else {
-            let closed = caller.is_some_and(|uid| {
-                meta.uid() != uid
-                    && std::fs::symlink_metadata(path.join("."))
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
-            });
-            if !closed {
-                r.complete = false;
-            }
+            r.complete = false;
             continue;
         };
         for entry in entries {
@@ -682,42 +636,78 @@ pub(crate) struct Snapshot {
     visited: usize,
 }
 
-/// The names of `anywhere` split into components, ready for
-/// [`handoff_path`].
-struct HandoffNames<'a>(Vec<Vec<&'a std::ffi::OsStr>>);
+/// A path as a case-insensitive volume may compare it: lower case, the
+/// letters whose folding is not a lower-case letter spelled out, and the
+/// characters HFS+ ignores left out. Folding on every system can only add
+/// findings.
+fn folded(path: &Path) -> Vec<u8> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes.to_ascii_lowercase();
+    };
+    if text.is_ascii() {
+        return bytes.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{17f}' => out.push('s'),
+            '\u{df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            '\u{200c}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{feff}' => {}
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out.into_bytes()
+}
 
-impl<'a> HandoffNames<'a> {
-    fn new(anywhere: &'a [String]) -> HandoffNames<'a> {
-        HandoffNames(
-            anywhere
+/// What the handoff audit looks for: the names of the trust-handoff class,
+/// in any directory and in the homes.
+#[derive(Debug)]
+pub(crate) struct HandoffNames {
+    class: Option<ClassPaths>,
+    /// Absolute paths, and as [`folded`] spells them.
+    homes: Vec<(PathBuf, Vec<u8>)>,
+    /// The caller's uid, as in [`Targets`].
+    caller: Option<u32>,
+}
+
+impl HandoffNames {
+    pub(crate) fn new(homes: &[PathBuf], caller: Option<u32>) -> HandoffNames {
+        use procage_policy::{HardDenyClass, presets};
+        HandoffNames {
+            class: presets::linux_class_paths(HardDenyClass::TrustHandoff),
+            homes: homes
                 .iter()
-                .map(|n| n.split('/').map(std::ffi::OsStr::new).collect())
+                .flat_map(|h| presets::HANDOFF_HOME.iter().map(move |r| h.join(r)))
+                .map(|p| (p.clone(), folded(&p)))
                 .collect(),
-        )
+            caller,
+        }
+    }
+
+    /// Whether `path` (folded) is, or lies inside, one of the names.
+    fn named(&self, path: &[u8]) -> bool {
+        self.class.as_ref().is_some_and(|c| c.named(path).is_some())
+            || self.homes.iter().any(|(_, home)| {
+                path.strip_prefix(&home[..])
+                    .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
+            })
     }
 }
 
-/// Whether `path` is a trust-handoff path: it is, or lies inside, an entry
-/// of `names` (names in any directory, such as `.git/hooks`) or of `home`
-/// (absolute).
-fn handoff_path(path: &Path, names: &HandoffNames<'_>, home: &[PathBuf]) -> bool {
-    let components: Vec<&std::ffi::OsStr> = path.iter().collect();
-    (0..components.len()).any(|i| {
-        let rest = &components[i..];
-        names.0.iter().any(|want| rest.starts_with(want))
-    }) || home.iter().any(|h| path.starts_with(h))
-}
-
 impl Snapshot {
-    /// The handoff files (`anywhere` names under the trees, and the `home`
-    /// paths), symbolic links and `.git` directories under `trees`.
-    pub(crate) fn take(
-        trees: &[PathBuf],
-        anywhere: &[String],
-        home: &[PathBuf],
-        limit: usize,
-    ) -> Snapshot {
-        let names = HandoffNames::new(anywhere);
+    /// The handoff files, symbolic links and `.git` directories under
+    /// `trees`, and the handoff files in the homes.
+    pub(crate) fn take(trees: &[PathBuf], names: &HandoffNames, limit: usize) -> Snapshot {
         let mut s = Snapshot {
             complete: true,
             ..Snapshot::default()
@@ -726,30 +716,32 @@ impl Snapshot {
             complete: true,
             ..LinkResult::default()
         };
-        for root in trees.iter().chain(home) {
-            walk(root, limit, None, &mut r, &mut |path, m, _| {
+        for root in trees.iter().chain(names.homes.iter().map(|(p, _)| p)) {
+            walk(root, limit, names.caller, &mut r, &mut |path, m, r| {
                 let t = m.file_type();
                 if t.is_symlink() {
-                    if let Ok(target) = std::fs::read_link(path) {
-                        s.links.insert(path.to_path_buf(), target);
+                    match std::fs::read_link(path) {
+                        Ok(target) => {
+                            s.links.insert(path.to_path_buf(), target);
+                        }
+                        Err(_) => r.complete = false,
                     }
                     return;
                 }
-                let name = path.file_name();
-                if t.is_dir() && name.is_some_and(|n| n == ".git") {
+                let spelled = folded(path);
+                let name = spelled.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
+                if t.is_dir() && name == b".git" {
                     s.repositories.insert(path.to_path_buf());
                 }
                 if t.is_file()
-                    && name.is_some_and(|n| n == "HEAD")
+                    && name == b"head"
                     && let Some(dir) = path.parent()
                     && git_layout(dir)
                 {
                     s.repositories.insert(dir.to_path_buf());
                 }
                 // A `.git` file (`gitdir: …`) points git elsewhere.
-                if handoff_path(path, &names, home)
-                    || (t.is_file() && name.is_some_and(|n| n == ".git"))
-                {
+                if names.named(&spelled) || (t.is_file() && name == b".git") {
                     s.files.insert(path.to_path_buf(), stamp(m));
                 }
             });
@@ -761,6 +753,96 @@ impl Snapshot {
         s.complete = r.complete;
         s.visited = r.visited;
         s
+    }
+}
+
+/// Where a cage's children may write, for the handoff audit.
+#[derive(Debug, Default)]
+struct Writes {
+    /// The trees and files the policy's rules name, and the fixed directory
+    /// of each glob.
+    paths: Vec<PathBuf>,
+    /// The grants a spawn binds, but the private temporary directory: it is
+    /// gone after the run.
+    grants: Vec<String>,
+    /// Every write rule is among these.
+    complete: bool,
+}
+
+impl Writes {
+    fn of(policy: &procage_policy::Policy) -> Writes {
+        use procage_policy::{Access, FsTarget, TMPDIR_GRANT};
+        use std::os::unix::ffi::OsStrExt;
+        let to_path =
+            |p: &procage_policy::AbsPath| PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()));
+        let mut out = Writes {
+            complete: true,
+            ..Writes::default()
+        };
+        for rule in policy.fs.iter().filter(|r| r.access == Access::Write) {
+            match &rule.target {
+                FsTarget::Subpath(p) | FsTarget::Literal(p) => out.paths.push(to_path(p)),
+                FsTarget::Glob(g) => out.paths.push(glob_root(g)),
+                _ => out.complete = false,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(layer) = &policy.linux {
+            let writes = layer
+                .landlock_extra
+                .iter()
+                .filter(|(_, a)| *a == Access::Write);
+            out.paths.extend(writes.map(|(p, _)| to_path(p)));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(layer) = &policy.seatbelt {
+            use procage_policy::seatbelt::{Effect, Filter};
+            for rule in layer.rules.iter().filter(|r| r.effect == Effect::Allow) {
+                let writes = rule.ops.iter().any(|op| {
+                    let op = op.as_str();
+                    op.starts_with("file-write") || matches!(op, "file*" | "default")
+                });
+                if !writes {
+                    continue;
+                }
+                out.complete &= !rule.filters.is_empty();
+                for filter in &rule.filters {
+                    match filter {
+                        Filter::Literal(p) | Filter::Subpath(p) => out.paths.push(to_path(p)),
+                        Filter::Glob(g) => out.paths.push(glob_root(g)),
+                        _ => out.complete = false,
+                    }
+                }
+            }
+        }
+        out.grants = policy
+            .grants
+            .iter()
+            .filter(|g| g.access == Access::Write && g.name.as_str() != TMPDIR_GRANT)
+            .map(|g| g.name.as_str().to_owned())
+            .collect();
+        out
+    }
+
+    /// The trees of a spawn with `grants`, links resolved, none inside
+    /// another; devices are left out.
+    fn trees(&self, grants: &[(String, PathBuf)]) -> Vec<PathBuf> {
+        let bound = grants.iter().filter(|(name, _)| self.grants.contains(name));
+        let mut all: Vec<PathBuf> = self
+            .paths
+            .iter()
+            .chain(bound.map(|(_, path)| path))
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .filter(|p| !p.starts_with("/dev"))
+            .collect();
+        all.sort();
+        let mut out: Vec<PathBuf> = Vec::new();
+        for path in all {
+            if !out.last().is_some_and(|above| path.starts_with(above)) {
+                out.push(path);
+            }
+        }
+        out
     }
 }
 
@@ -882,30 +964,37 @@ pub(crate) fn exemptions(
 pub(crate) struct CageAudit {
     mode: LinkAudit,
     targets: Targets,
-    /// With the handoff audit: the writable trees, the handoff names in any
-    /// directory, and the handoff paths in the homes.
-    handoff: Option<(Vec<PathBuf>, Vec<String>, Vec<PathBuf>)>,
+    /// With the handoff audit: where the children write, and the names.
+    handoff: Option<(Writes, HandoffNames)>,
     limit: usize,
 }
 
 impl CageAudit {
+    /// The audits `options` ask for: the link check of `targets`, and the
+    /// handoff audit of what `policy` lets a child write, with the names in
+    /// `homes`.
     pub(crate) fn new(
-        mode: LinkAudit,
+        policy: &procage_policy::Policy,
+        options: &crate::CageOptions,
         targets: Targets,
-        handoff: Option<(Vec<PathBuf>, Vec<String>, Vec<PathBuf>)>,
-        limit: usize,
+        homes: &[PathBuf],
     ) -> CageAudit {
         CageAudit {
-            mode,
+            mode: options.link_audit,
+            handoff: options
+                .handoff_audit
+                .then(|| (Writes::of(policy), HandoffNames::new(homes, targets.caller))),
             targets,
-            handoff,
-            limit,
+            limit: options.walk_limit,
         }
     }
 
-    /// The link check of one spawn, the last thing before the fork: `Err`
-    /// with the findings when the mode refuses them.
-    pub(crate) fn before_spawn(self: &std::sync::Arc<Self>) -> Result<RunAudit, Vec<LinkFinding>> {
+    /// The link check of one spawn with `grants`, the last thing before the
+    /// fork: `Err` with the findings when the mode refuses them.
+    pub(crate) fn before_spawn(
+        self: &std::sync::Arc<Self>,
+        grants: &[(String, PathBuf)],
+    ) -> Result<RunAudit, Vec<LinkFinding>> {
         let links = match self.mode {
             // Nothing was examined, so nothing is known to be clean.
             LinkAudit::Off => LinkResult::default(),
@@ -914,10 +1003,11 @@ impl CageAudit {
         if self.mode == LinkAudit::Refuse && !links.findings.is_empty() {
             return Err(links.findings);
         }
-        let before = self
-            .handoff
-            .as_ref()
-            .map(|(trees, anywhere, home)| Snapshot::take(trees, anywhere, home, self.limit));
+        let before = self.handoff.as_ref().map(|(writes, names)| {
+            let trees = writes.trees(grants);
+            let before = Snapshot::take(&trees, names, self.limit);
+            (trees, before)
+        });
         Ok(RunAudit {
             cage: self.clone(),
             links,
@@ -931,7 +1021,8 @@ impl CageAudit {
 pub(crate) struct RunAudit {
     cage: std::sync::Arc<CageAudit>,
     links: LinkResult,
-    before: Option<Snapshot>,
+    /// The trees, and their state before the run.
+    before: Option<(Vec<PathBuf>, Snapshot)>,
 }
 
 impl RunAudit {
@@ -941,12 +1032,12 @@ impl RunAudit {
     pub(crate) fn finish(&self, ended: bool) -> Audit {
         let (handoff, handoff_complete, handoff_visited) = match (&self.before, &self.cage.handoff)
         {
-            (Some(before), Some((trees, anywhere, home))) => {
-                let after = Snapshot::take(trees, anywhere, home, self.cage.limit);
+            (Some((trees, before)), Some((writes, names))) => {
+                let after = Snapshot::take(trees, names, self.cage.limit);
                 let (found, complete) = handoff(before, &after);
                 (
                     Some(found),
-                    complete && ended,
+                    complete && ended && writes.complete,
                     before.visited + after.visited,
                 )
             }
@@ -1066,8 +1157,8 @@ mod tests {
         let d = scratch("handoff");
         std::fs::create_dir_all(d.join(".vscode")).unwrap();
         std::fs::write(d.join(".vscode/settings.json"), "{}").unwrap();
-        let anywhere = vec![".vscode".to_string(), ".git/hooks".to_string()];
-        let before = Snapshot::take(std::slice::from_ref(&d), &anywhere, &[], 1000);
+        let names = HandoffNames::new(&[], None);
+        let before = Snapshot::take(std::slice::from_ref(&d), &names, 1000);
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(d.join(".vscode/settings.json"), "{\"x\":1}").unwrap();
         std::fs::write(d.join(".vscode/tasks.json"), "{}").unwrap();
@@ -1075,7 +1166,7 @@ mod tests {
         std::fs::write(d.join("sub/.git/hooks/pre-commit"), "#!/bin/sh").unwrap();
         std::os::unix::fs::symlink("/etc/passwd", d.join("build")).unwrap();
         std::fs::write(d.join("plain.txt"), "x").unwrap();
-        let after = Snapshot::take(std::slice::from_ref(&d), &anywhere, &[], 1000);
+        let after = Snapshot::take(std::slice::from_ref(&d), &names, 1000);
         let (found, complete) = handoff(&before, &after);
         assert!(complete);
         let has =
@@ -1128,7 +1219,8 @@ mod tests {
         }
         std::fs::write(outside.join("HEAD"), "x").unwrap();
         std::os::unix::fs::symlink(&outside, d.join("linked")).unwrap();
-        let before = Snapshot::take(std::slice::from_ref(&d), &[], &[], 1000);
+        let names = HandoffNames::new(&[], None);
+        let before = Snapshot::take(std::slice::from_ref(&d), &names, 1000);
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(d.join("bare/config"), "[core]\n\tfsmonitor = x").unwrap();
         std::fs::write(d.join("bare/hooks/post-checkout"), "#!/bin/sh").unwrap();
@@ -1144,7 +1236,7 @@ mod tests {
         std::fs::write(linked.join("HEAD"), "x").unwrap();
         std::fs::write(linked.join("commondir"), "../../bare").unwrap();
         std::fs::create_dir_all(d.join("vendor/data/objects")).unwrap();
-        let after = Snapshot::take(std::slice::from_ref(&d), &[], &[], 1000);
+        let after = Snapshot::take(std::slice::from_ref(&d), &names, 1000);
         let (found, complete) = handoff(&before, &after);
         assert!(complete);
         let has = |p: &Path, k: &HandoffKind| found.iter().any(|f| f.path == p && &f.kind == k);
@@ -1173,7 +1265,7 @@ mod tests {
             "a link is not entered: {found:?}"
         );
         // Past the limit the result is incomplete.
-        let cut = Snapshot::take(std::slice::from_ref(&d), &[], &[], 3);
+        let cut = Snapshot::take(std::slice::from_ref(&d), &names, 3);
         assert!(!handoff(&before, &cut).1);
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&outside);
@@ -1240,6 +1332,17 @@ mod tests {
             },
             1000,
         );
+        let below = |caller| {
+            links(
+                &Targets {
+                    trees: vec![(d.join("t/closed/tree"), true)],
+                    caller: Some(caller),
+                    ..Targets::default()
+                },
+                1000,
+            )
+        };
+        let below = [mine, mine.wrapping_add(1)].map(|c| below(c).complete);
         std::fs::set_permissions(d.join("t/closed"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         if unreadable {
@@ -1249,6 +1352,8 @@ mod tests {
                 foreign.complete,
                 "another user's closed directory is skipped"
             );
+            assert!(!below[0], "its own, on the way to a target");
+            assert!(below[1], "another user's, on the way to a target");
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1310,11 +1415,13 @@ mod tests {
                 std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o0)).unwrap();
             }
             let mine = std::fs::metadata(&root).unwrap().uid();
+            let pattern =
+                procage_policy::Glob::new(format!("{}/**/e1*", root.display()).as_str()).unwrap();
             for (caller, limit) in [(mine, 10_000), (mine.wrapping_add(1), 10_000), (mine, 17)] {
                 let targets = Targets {
                     trees: vec![(protected.clone(), false), (root.join("missing"), true)],
                     classes: vec![(open.clone(), true)],
-                    globs: vec![(root.clone(), format!("{}/**/e1*", root.display()), false)],
+                    globs: vec![(root.clone(), pattern.clone(), false)],
                     caller: Some(caller),
                     ..Targets::default()
                 };
@@ -1345,11 +1452,20 @@ mod tests {
             trees: vec![(d.join("t"), true)],
             ..Targets::default()
         };
-        let cage = std::sync::Arc::new(CageAudit::new(LinkAudit::Refuse, targets.clone(), None, 2));
-        let run = cage.before_spawn().expect("no finding, no refusal");
+        let cage = |mode| {
+            std::sync::Arc::new(CageAudit {
+                mode,
+                targets: targets.clone(),
+                handoff: None,
+                limit: 2,
+            })
+        };
+        let run = cage(LinkAudit::Refuse)
+            .before_spawn(&[])
+            .expect("no finding, no refusal");
         assert!(!run.finish(true).links_complete);
-        let off = std::sync::Arc::new(CageAudit::new(LinkAudit::Off, targets, None, 2));
-        assert!(!off.before_spawn().unwrap().finish(true).links_complete);
+        let off = cage(LinkAudit::Off);
+        assert!(!off.before_spawn(&[]).unwrap().finish(true).links_complete);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1362,8 +1478,8 @@ mod tests {
         let file = d.join(".vscode/settings.json");
         std::fs::write(&file, "aaaa").unwrap();
         let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
-        let anywhere = vec![".vscode".to_string()];
-        let before = Snapshot::take(std::slice::from_ref(&d), &anywhere, &[], 100);
+        let names = HandoffNames::new(&[], None);
+        let before = Snapshot::take(std::slice::from_ref(&d), &names, 100);
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&file, "bbbb").unwrap();
         std::fs::File::options()
@@ -1372,7 +1488,7 @@ mod tests {
             .unwrap()
             .set_modified(mtime)
             .unwrap();
-        let after = Snapshot::take(std::slice::from_ref(&d), &anywhere, &[], 100);
+        let after = Snapshot::take(std::slice::from_ref(&d), &names, 100);
         let (found, _) = handoff(&before, &after);
         assert!(
             found
@@ -1422,27 +1538,12 @@ mod tests {
         std::fs::write(d.join("ws/plain"), "x").unwrap();
         std::fs::hard_link(d.join("ws/plain"), d.join("ws/plain2")).unwrap();
         let classes = class_paths(&[d.join("home")], &[".ssh"], &[], true);
-        let pattern = format!("{}/ws/**/*.toml", d.display());
+        let pattern = procage_policy::Glob::new(&format!("{}/ws/**/*.toml", d.display())).unwrap();
         let targets = Targets {
             classes,
             globs: vec![(d.join("ws"), pattern, false)],
             ..Targets::default()
         };
-        assert_eq!(
-            glob_match("/a/**/*.toml", Path::new("/a/b/c.toml")),
-            Some(true)
-        );
-        assert_eq!(
-            glob_match("/a/**/*.toml", Path::new("/a/c.toml")),
-            Some(true)
-        );
-        assert_eq!(
-            glob_match("/a/**/*.toml", Path::new("/a/app-alias")),
-            Some(false)
-        );
-        assert_eq!(glob_match("/a/?.rs", Path::new("/a/x.rs")), Some(true));
-        assert_eq!(glob_match("/a/\\*", Path::new("/a/x")), Some(false));
-        assert_eq!(glob_match("/a/[ab]", Path::new("/a/a")), None);
         let r = links(&targets, 1000);
         let paths: Vec<&PathBuf> = r.findings.iter().map(|f| &f.path).collect();
         assert!(paths.contains(&&d.join("home/.ssh/id")), "{paths:?}");

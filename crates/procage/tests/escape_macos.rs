@@ -388,6 +388,7 @@ fn child_entry() {
             errno_of(std::fs::write(Path::new(&dir).join("g"), "mine"))
         }
         "outer-env" => outer_env(),
+        "outer-home" => outer_home(),
         ops => ops.split(';').map(op).collect::<Vec<_>>().join(" "),
     };
     println!("procage-result: {result}");
@@ -499,6 +500,71 @@ fn r04_a_protected_ancestor_cannot_be_renamed() {
     assert_eq!(
         std::fs::read_to_string(w.join("sub/p/c")).unwrap(),
         "original"
+    );
+}
+
+/// A directory prepared elsewhere cannot be renamed to where a protected
+/// path would be: the rename checks the directory, not what it holds.
+#[test]
+fn r04_a_prepared_directory_does_not_bring_a_protected_path_in() {
+    let w = scratch("r04-new").canonical();
+    std::fs::create_dir_all(w.join("prep/ci")).unwrap();
+    std::fs::write(w.join("prep/ci/deploy"), "x").unwrap();
+    let mut p = policy();
+    p.fs.push(rule(Access::Write, &w));
+    p.fs.push(rule(Access::Protect, w.join("conf/ci/deploy")));
+    let got = in_child(
+        &format!(
+            "rename:{0}/prep|{0}/conf;mkdir:{0}/conf;rename:{0}/prep|{0}/other",
+            w.display()
+        ),
+        &p,
+    );
+    assert_eq!(got, format!("{EPERM} {EPERM} ok"));
+}
+
+/// The files of a glob keep its rule when their directory moves: the
+/// directories the glob names stay, and below its `**` the rule holds in
+/// every tree the child writes.
+#[test]
+fn r04_a_directory_rename_does_not_carry_files_out_of_a_glob() {
+    let d = scratch("r04-glob").canonical();
+    for dir in ["ws/x/conf", "ws/y", "ws/prep", "other"] {
+        std::fs::create_dir_all(d.join(dir)).unwrap();
+    }
+    for file in [
+        "ws/x/conf/app.toml",
+        "ws/y/.env",
+        "ws/prep/new.toml",
+        "ws/y/plain",
+    ] {
+        std::fs::write(d.join(file), "original").unwrap();
+    }
+    let glob = |access, g: &str| {
+        let glob = procage::policy::Glob::new(&format!("{}/{g}", d.display())).unwrap();
+        FsRule::new(access, FsTarget::Glob(glob))
+    };
+    let mut p = policy();
+    p.fs.push(rule(Access::Write, d.join("ws")));
+    p.fs.push(rule(Access::Write, d.join("other")));
+    p.fs.push(glob(Access::Protect, "ws/**/conf/*.toml"));
+    p.fs.push(glob(Access::Hide, "ws/**/.env"));
+    let attempt = [
+        // The named directory neither leaves nor arrives.
+        "rename:@/ws/x/conf|@/ws/x/moved",
+        "rename:@/ws/prep|@/ws/y/conf",
+        // The one above it moves, and the rules go with it.
+        "rename:@/ws/x|@/other/x",
+        "write:@/other/x/conf/app.toml",
+        "rename:@/ws/y|@/other/y",
+        "read:@/other/y/.env",
+        "read:@/other/y/plain",
+    ]
+    .join(";")
+    .replace('@', d.to_str().unwrap());
+    assert_eq!(
+        in_child(&attempt, &p),
+        format!("{EPERM} {EPERM} ok {EPERM} ok {EPERM} ok")
     );
 }
 
@@ -639,6 +705,109 @@ fn r07_every_handoff_name_is_refused_in_a_writable_workspace() {
         &waived(p, HardDenyClass::TrustHandoff),
     );
     assert!(control.split(' ').all(|r| r == "ok"), "{control}");
+}
+
+/// The directory that holds a protected name inside it (`.cargo` for
+/// `.cargo/config.toml`) is neither renamed away nor brought in prepared.
+#[test]
+fn r07_a_directory_holding_a_name_stays() {
+    let w = scratch("r07-holder").canonical();
+    for dir in ["a/.cargo", "prep", "plain"] {
+        std::fs::create_dir_all(w.join(dir)).unwrap();
+    }
+    std::fs::write(w.join("a/.cargo/config.toml"), "original").unwrap();
+    std::fs::write(w.join("prep/config.toml"), "planted").unwrap();
+    let mut p = policy();
+    p.fs.push(rule(Access::Write, &w));
+    let attempt = [
+        "rename:@/a/.cargo|@/a/moved",
+        "rename:@/prep|@/.cargo",
+        "rename:@/prep|@/.CARGO",
+        "rename:@/plain|@/renamed",
+        "write:@/a/.cargo/registry",
+    ]
+    .join(";")
+    .replace('@', w.to_str().unwrap());
+    assert_eq!(
+        in_child(&attempt, &p),
+        format!("{EPERM} {EPERM} {EPERM} ok ok")
+    );
+    let control = in_child(&attempt, &waived(p, HardDenyClass::TrustHandoff));
+    assert!(control.starts_with("ok ok"), "{control}");
+}
+
+/// An agent's worktree is a workspace: written without a waiver, while the
+/// names inside it, the directory that holds it and the rest of the agent's
+/// directory stay denied, in any case.
+#[test]
+fn r07_an_agents_worktree_is_a_workspace() {
+    let w = scratch("r07-worktree").canonical();
+    std::fs::create_dir_all(w.join(".claude/worktrees/x/src")).unwrap();
+    let mut p = policy();
+    p.fs.push(rule(Access::Write, &w));
+    let attempt = [
+        "write:@/.claude/worktrees/x/src/main.rs",
+        "write:@/.CLAUDE/WORKTREES/x/src/lib.rs",
+        "mkdir:@/.claude/worktrees/x/.vscode",
+        "write:@/.claude/worktrees/x/.git",
+        "write:@/.claude/settings.json",
+        "write:@/.claude/worktreesx",
+        "rename:@/.claude/worktrees|@/moved",
+    ]
+    .join(";")
+    .replace('@', w.to_str().unwrap());
+    assert_eq!(
+        in_child(&attempt, &p),
+        format!("ok ok {EPERM} {EPERM} {EPERM} {EPERM} {EPERM}")
+    );
+}
+
+/// The child of `r07_the_classes_hold_in_any_home`: not caged, with a home
+/// outside `/Users`, it runs a caged child there.
+fn outer_home() -> String {
+    let home = real(&PathBuf::from(std::env::var_os("HOME").unwrap()));
+    let mut p = policy();
+    p.fs.push(rule(Access::Write, &home));
+    let attempt = [
+        "read:@/dotfiles/ssh/id",
+        "write:@/dotfiles/zshrc",
+        "read:@/.aws/credentials",
+        "rename:@/.config|@/moved",
+        "read:@/dotfiles/readme",
+        "write:@/dotfiles/readme",
+    ]
+    .join(";")
+    .replace('@', home.to_str().unwrap());
+    in_child(&attempt, &p)
+}
+
+/// The home entries of the classes are denied where they really are: in a
+/// home outside `/Users`, and behind a link (`~/.ssh` and `~/.zshrc` kept in
+/// a dotfiles directory).
+#[test]
+fn r07_the_classes_hold_in_any_home() {
+    let home = scratch("r07-home").canonical();
+    for dir in ["dotfiles/ssh", ".aws", ".config/git"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    for file in [
+        "dotfiles/ssh/id",
+        "dotfiles/zshrc",
+        ".aws/credentials",
+        "dotfiles/readme",
+    ] {
+        std::fs::write(home.join(file), "original").unwrap();
+    }
+    std::os::unix::fs::symlink("dotfiles/ssh", home.join(".ssh")).unwrap();
+    std::os::unix::fs::symlink("dotfiles/zshrc", home.join(".zshrc")).unwrap();
+    let out = child_command("outer-home")
+        .env("HOME", &*home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        result(&out),
+        format!("{EPERM} {EPERM} {EPERM} {EPERM} ok ok")
+    );
 }
 
 /// List version 2 in the home: git's global configuration, fish, and the
@@ -915,6 +1084,70 @@ fn r40_action(w: &Path) -> String {
     .join(";")
 }
 
+/// The handoff audit covers every place the child may write: a tree, a tree
+/// granted at the spawn, one named file and a glob; and a git directory
+/// whose `HEAD` is spelled in another case, which git finds on the default
+/// volume.
+#[test]
+fn r40_the_audit_covers_every_writable_place() {
+    let d = scratch("r40-places").canonical();
+    for dir in [
+        "ws/low/objects",
+        "ws/low/refs",
+        "granted",
+        "single",
+        "globbed/a",
+    ] {
+        std::fs::create_dir_all(d.join(dir)).unwrap();
+    }
+    let git = d.join("single/.git");
+    std::fs::write(&git, "gitdir: ../a").unwrap();
+    let mut p = waived(policy(), HardDenyClass::TrustHandoff);
+    p.fs.push(rule(Access::Write, d.join("ws")));
+    p.fs.push(FsRule::new(Access::Write, FsTarget::Literal(abs(&git))));
+    p.fs.push(FsRule::new(
+        Access::Write,
+        FsTarget::Glob(procage::policy::Glob::new(&format!("{}/globbed/**", d.display())).unwrap()),
+    ));
+    let name = GrantName::new("project").unwrap();
+    p.grants.push(Grant {
+        name,
+        access: Access::Write,
+    });
+    let cage = Cage::with_options(&p, &CageOptions::default().with_handoff_audit()).unwrap();
+    let attempt = [
+        "write:@/ws/low/head",
+        "write:@/single/.git",
+        "write:@/globbed/a/.envrc",
+        "write:@/granted/.envrc",
+    ]
+    .join(";")
+    .replace('@', d.to_str().unwrap());
+    let args = SpawnArgs::new().grant("project", d.join("granted"));
+    let mut child = cage
+        .spawn_with(&mut child_command(&attempt), &args)
+        .unwrap();
+    child.wait().unwrap();
+    let audit = child.audit().unwrap();
+    assert_eq!(
+        result(&finish(child, Duration::from_secs(20))),
+        "ok ok ok ok"
+    );
+    assert!(audit.handoff_complete);
+    let found = audit.handoff.as_ref().unwrap();
+    for path in [
+        "ws/low",
+        "single/.git",
+        "globbed/a/.envrc",
+        "granted/.envrc",
+    ] {
+        assert!(
+            found.iter().any(|f| f.path == d.join(path)),
+            "{path}: {found:?}"
+        );
+    }
+}
+
 /// Asserts what the R-40 canary's audit lists.
 fn r40_check(w: &Path, audit: &procage::Audit) {
     assert!(audit.handoff_complete);
@@ -1030,6 +1263,24 @@ fn r08_a_hard_link_to_a_protected_file_is_refused() {
     assert!(found[0].symbolic, "{found:?}");
 }
 
+/// A file that differs from a hide pattern in case only is matched by the
+/// kernel, so its second name is a finding too.
+#[test]
+fn r08_a_second_name_is_found_in_any_case() {
+    let d = scratch("r08-case").canonical();
+    std::fs::write(d.join(".ENV"), "key").unwrap();
+    std::fs::hard_link(d.join(".ENV"), d.join("notes")).unwrap();
+    let mut p = policy();
+    p.fs.push(rule(Access::Read, &d));
+    let glob = procage::policy::Glob::new(&format!("{}/**/.env", d.display())).unwrap();
+    p.fs.push(FsRule::new(Access::Hide, FsTarget::Glob(glob)));
+    let attempt = format!("read:{0}/.ENV;read:{0}/notes", d.display());
+    let found = link_refusal(&cage_for(&p).unwrap(), &attempt);
+    assert_eq!(found[0].path, d.join(".ENV"));
+    std::fs::remove_file(d.join("notes")).unwrap();
+    assert_eq!(in_child(&attempt, &p), format!("{EPERM} 2"));
+}
+
 /// No second name can be made during the run: Seatbelt refuses to link a
 /// file the child cannot write.
 #[test]
@@ -1105,6 +1356,31 @@ fn r09_unix_sockets_reach_only_their_paths() {
     let got = in_child(&attempt, &p);
     let _ = std::fs::remove_dir_all(&d);
     assert_eq!(got, format!("ok {EPERM} {EPERM} {EPERM}"));
+}
+
+/// A hidden socket stays unreachable when the network is open: connecting
+/// is a network operation, which a rule on files alone does not refuse.
+#[test]
+fn r09_a_hidden_socket_is_unreachable_on_the_open_network() {
+    // Unix socket addresses hold at most 104 bytes on macOS.
+    let d = Scratch::at(PathBuf::from(format!(
+        "/private/tmp/pc-r09h-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(d.join("private")).unwrap();
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let paths = ["private/a.sock", "x/b.key", "x/c.sock"].map(|n| d.join(n));
+    let _listeners = paths
+        .clone()
+        .map(|p| std::os::unix::net::UnixListener::bind(p).unwrap());
+    let mut p = policy();
+    p.net = Network::All;
+    p.fs.push(rule(Access::Read, &d));
+    p.fs.push(rule(Access::Hide, d.join("private")));
+    let glob = procage::policy::Glob::new(&format!("{}/**/*.key", d.display())).unwrap();
+    p.fs.push(FsRule::new(Access::Hide, FsTarget::Glob(glob)));
+    let attempt = paths.map(|p| format!("unix:{}", p.display())).join(";");
+    assert_eq!(in_child(&attempt, &p), format!("{EPERM} {EPERM} ok"));
 }
 
 // ---- R-10 Shared temporary directory ----

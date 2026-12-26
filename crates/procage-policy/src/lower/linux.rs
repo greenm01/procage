@@ -179,9 +179,12 @@ fn class_rules(class: HardDenyClass) -> Vec<SeccompRule> {
             deny(Syscall::Umount2),
             deny(Syscall::PivotRoot),
             deny(Syscall::OpenTree),
+            deny(Syscall::OpenTreeAttr),
+            deny(Syscall::MountSetattr),
             deny(Syscall::MoveMount),
             deny(Syscall::Fsopen),
             deny(Syscall::Fsmount),
+            deny(Syscall::Fspick),
         ],
         HardDenyClass::SocketFamilies => {
             vec![deny_if(
@@ -580,6 +583,17 @@ pub(super) fn lower(
         }
     };
 
+    // A datagram socket of a pair sends to any path, connected or not, so
+    // where Unix sockets are refused and Landlock does not rule on their
+    // paths (ABI 9), there is no such pair either (nor `SOCK_RAW`, which
+    // Unix sockets take as one): both types have this bit, streams and
+    // sequenced packets do not.
+    if policy.net != Network::All && policy.ipc.unix_sockets.is_empty() && abi < 9 {
+        seccomp.push(deny_if(
+            Syscall::Socketpair,
+            Condition::FlagsAny { arg: 1, mask: 2 },
+        ));
+    }
     let mut mask_unix_sockets = false;
     let mut unix_socket_paths = Vec::new();
     if !policy.ipc.unix_sockets.is_empty() {
@@ -693,6 +707,17 @@ pub(super) fn lower(
                 ledger.outcome(Construct::LifetimeTree, Outcome::Exact, None, "");
             }
         }
+    }
+    if policy.process.signals != Signals::SameUser {
+        // A CPU limit set on another process kills it (`SIGXCPU`, then
+        // `SIGKILL`), which no signal rule sees. Its own (pid 0) stays.
+        seccomp.push(deny_if(
+            Syscall::Prlimit64,
+            Condition::FlagsAny {
+                arg: 0,
+                mask: u32::MAX,
+            },
+        ));
     }
     match policy.process.signals {
         // Landlock's signal scope (ABI 6). Below it, T1 runs the program in

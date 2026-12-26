@@ -123,6 +123,14 @@ fn the_class_lists_are_pinned() {
     for regex in lines.split("(regex \"").skip(1) {
         let text = regex.split("\")").next().unwrap();
         assert!(text.len() < 1024, "a regex libsandbox refuses: {text}");
+        // Nested alternations of negated sets, eleven deep, make its
+        // compiler write past a buffer (measured on macOS 27.2.1).
+        let mut depth = 0;
+        let deepest = text.bytes().map(|b| {
+            depth += i32::from(b == b'(') - i32::from(b == b')');
+            depth
+        });
+        assert!(deepest.max() < Some(6), "deeply nested: {text}");
     }
     for (needle, class) in [
         (r#"|\\.[sS][sS][hH]|"#, "secrets"),
@@ -140,7 +148,11 @@ fn the_class_lists_are_pinned() {
             r#"[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[cC][oO][mM][mM][oO][nN][dD][iI][rR]|"#,
             "submodule control file",
         ),
-        (r#"\\.[hH][uU][sS][kK][yY])(/.*)?"#, "hook manager"),
+        (r#"\\.[hH][uU][sS][kK][yY]"#, "hook manager"),
+        (
+            r#")(/([wW][oO][rR][kK][tT][rR][eE][eE][sS]|([^wW/][^/]*|[wW]([^oO/]"#,
+            "agent directory without its worktrees",
+        ),
         (
             r#"|\\.[cC][oO][nN][fF][iI][gG]/[gG][iI][tT]|"#,
             "home git config",
@@ -396,8 +408,9 @@ fn presets_do_not_reach_other_processes_on_linux() {
     }
 }
 
-/// Waiving `trust-handoff` removes exactly the class's two rules (the names
-/// and the git entries) and nothing else.
+/// Waiving `trust-handoff` removes exactly the class's three rules (the
+/// names, the git entries and the directories the names lie in) and nothing
+/// else.
 #[test]
 fn the_trust_handoff_waiver_removes_exactly_the_class() {
     let w = AbsPath::new("/work").unwrap();
@@ -412,9 +425,9 @@ fn the_trust_handoff_waiver_removes_exactly_the_class() {
         waived.iter().all(|l| full.contains(l)),
         "the waiver added a rule"
     );
-    assert_eq!(gone.len(), 2, "{gone:?}");
+    assert_eq!(gone.len(), 3, "{gone:?}");
     assert!(
-        gone.iter().all(|l| l.starts_with("(deny file-write* (")),
+        gone.iter().all(|l| l.starts_with("(deny file-write")),
         "{gone:?}"
     );
     assert!(gone.iter().any(|l| l.contains(r#"[hH][uU][sS][kK][yY]"#)));

@@ -16,7 +16,8 @@ use crate::policy::Policy;
 use crate::sbpl::Filter;
 use crate::seatbelt::Effect;
 
-/// How a filter of a rule matches a file question.
+/// How a filter of a rule matches a file question, ASCII letters in either
+/// case, as Seatbelt does on every volume. The values are in lower case.
 #[derive(Debug, Clone)]
 pub(super) enum Matcher {
     Literal(Vec<u8>),
@@ -28,6 +29,10 @@ pub(super) enum Matcher {
     Ancestors(Vec<u8>),
     /// A grant's extension.
     Grant(String),
+    /// A directory.
+    Directory,
+    /// Every one of these matches.
+    All(Vec<Matcher>),
     /// `file-mode`: the file has these mode bits.
     Mode(u32),
     /// Any other filter: it never applies to a file, or cannot be judged.
@@ -43,21 +48,32 @@ pub(super) fn subpath(path: &[u8], base: &[u8]) -> bool {
 impl Matcher {
     pub(super) fn of(filter: &Filter) -> Matcher {
         match filter {
-            Filter::Literal(v) => Matcher::Literal(v.clone()),
-            Filter::Subpath(v) => Matcher::Subpath(v.clone()),
-            Filter::Regex(r) => Regex::new(r).map_or(Matcher::Unknown, Matcher::Regex),
-            Filter::FileRegex(r) => Regex::new(r).map_or(Matcher::Unknown, Matcher::FileRegex),
-            Filter::PathAncestors(v) => Matcher::Ancestors(v.clone()),
+            Filter::Literal(v) => Matcher::Literal(v.to_ascii_lowercase()),
+            Filter::Subpath(v) => Matcher::Subpath(v.to_ascii_lowercase()),
+            Filter::Regex(r) => {
+                Regex::new(&r.to_ascii_lowercase()).map_or(Matcher::Unknown, Matcher::Regex)
+            }
+            Filter::FileRegex(r) => {
+                Regex::new(&r.to_ascii_lowercase()).map_or(Matcher::Unknown, Matcher::FileRegex)
+            }
+            Filter::PathAncestors(v) => Matcher::Ancestors(v.to_ascii_lowercase()),
             Filter::Extension(class) => class
                 .strip_prefix("procage.")
                 .map_or(Matcher::Unknown, |n| Matcher::Grant(n.into())),
             Filter::FileMode(bits) => Matcher::Mode(*bits),
+            Filter::Directory => Matcher::Directory,
+            Filter::All(all) => Matcher::All(all.iter().map(Matcher::of).collect()),
             _ => Matcher::Unknown,
         }
     }
 
     /// `Some(matched)`, or `None` when it cannot be judged.
     pub(super) fn matches(&self, path: &[u8], mode: u32, context: &Context) -> Option<bool> {
+        self.folded(&path.to_ascii_lowercase(), mode, context)
+    }
+
+    /// [`Matcher::matches`] of a path in lower case.
+    fn folded(&self, path: &[u8], mode: u32, context: &Context) -> Option<bool> {
         Some(match self {
             Matcher::Literal(v) => path == v.as_slice(),
             Matcher::Subpath(v) => subpath(path, v),
@@ -72,8 +88,22 @@ impl Matcher {
             Matcher::Ancestors(v) => subpath(v, path),
             Matcher::Grant(name) => context
                 .grant(name)
-                .is_some_and(|g| subpath(path, g.as_bytes())),
+                .is_some_and(|g| subpath(path, &g.as_bytes().to_ascii_lowercase())),
             Matcher::Mode(bits) => mode & bits == *bits,
+            Matcher::Directory => match mode & 0o170_000 {
+                0 => return None,
+                kind => kind == 0o040_000,
+            },
+            Matcher::All(all) => {
+                let answers: Vec<_> = all.iter().map(|m| m.folded(path, mode, context)).collect();
+                if answers.contains(&Some(false)) {
+                    false
+                } else if answers.contains(&None) {
+                    return None;
+                } else {
+                    true
+                }
+            }
             Matcher::Unknown => return None,
         })
     }

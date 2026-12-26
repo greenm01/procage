@@ -1270,8 +1270,7 @@ impl ChildPlan {
     #[must_use]
     pub(crate) fn install(self, command: &mut std::process::Command) -> crate::unix::Installed {
         use std::os::unix::process::CommandExt;
-        let mut plan = self;
-        let (installed, spent) = crate::unix::Installed::new();
+        let (installed, run) = crate::unix::Installed::new(self, ChildPlan::run);
         // SAFETY: `run` issues only system calls (sigaction, setsid or setpgid,
         // setrlimit, proc_info through proc_pidinfo, fcntl, getdtablesize,
         // __mac_syscall, getpid, open and close of the static canary) and
@@ -1279,10 +1278,10 @@ impl ChildPlan {
         // and sandbox_extension_consume, which issue system calls without
         // allocating or locking (verified by disassembly on 26.6.2 and by
         // the multithreaded spawn test). Everything it reads was allocated
-        // in the parent and is owned by the closure; the spent check is an
-        // atomic load.
+        // in the parent and is kept by the guard; taking it is one atomic
+        // operation.
         unsafe {
-            command.pre_exec(move || if spent() { Ok(()) } else { plan.run() });
+            command.pre_exec(run);
         }
         installed
     }

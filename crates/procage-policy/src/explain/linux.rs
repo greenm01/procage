@@ -113,32 +113,25 @@ impl Model {
                 .any(|rel| subpath(path, &joined(bytes(h), rel)))
         });
         let system = class.system.iter().any(|p| subpath(path, bytes(p)));
-        let anywhere = self.t1()
-            && class.anywhere.iter().any(|name| {
-                // Some directory `d/name` above or at `path` with `d` in a
-                // writable tree.
-                let suffix = joined(b"", name);
-                let mut end = path.len();
-                loop {
-                    let candidate = &path[..end];
-                    if candidate.ends_with(&suffix) {
-                        let dir = &candidate[..candidate.len() - suffix.len()];
-                        let dir: &[u8] = if dir.is_empty() { b"/" } else { dir };
-                        if self.writable(context).any(|w| subpath(dir, w)) {
-                            return true;
-                        }
-                    }
-                    match candidate.iter().rposition(|&b| b == b'/') {
-                        Some(0) | None => return false,
-                        Some(i) => end = i,
-                    }
-                }
-            });
+        let writable = self.t1() && self.writable(context).any(|w| subpath(path, w));
+        // `d/name` at or above `path`: found by the walk, or above the root
+        // of the writable tree. A name that holds worktrees is covered whole
+        // where the walk finds it, so one inside a wider tree is too.
+        let anywhere = writable
+            && (class.named(path).is_some()
+                || self.writable(context).any(|w| {
+                    subpath(path, w)
+                        && class.worktrees.iter().any(|dir| {
+                            let name = dir.split('/').next().unwrap_or(dir);
+                            path.get(w.len()..).is_some_and(|below| {
+                                below.split(|&b| b == b'/').any(|c| c == name.as_bytes())
+                            })
+                        })
+                }));
         // The git structure the T1 walk covers: control files of submodule
         // and worktree git directories under a writable tree.
-        let git = self.t1()
+        let git = writable
             && class.pin_git
-            && self.writable(context).any(|w| subpath(path, w))
             && crate::presets::HANDOFF_GIT_CONTROL.iter().any(|p| {
                 let glob = crate::glob::Glob::new(&alloc::format!("/**/{p}/**"));
                 glob.ok()

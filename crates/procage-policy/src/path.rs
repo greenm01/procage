@@ -199,6 +199,14 @@ impl TryFrom<Vec<u8>> for AbsPath {
     }
 }
 
+impl core::str::FromStr for AbsPath {
+    type Err = PathError;
+
+    fn from_str(text: &str) -> Result<Self, PathError> {
+        Self::new(text.as_bytes())
+    }
+}
+
 impl TryFrom<&str> for AbsPath {
     type Error = PathError;
 

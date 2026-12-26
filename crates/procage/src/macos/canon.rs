@@ -246,6 +246,89 @@ pub(crate) fn resolve_glob(glob: &Glob) -> Result<Glob, CageError> {
     })
 }
 
+/// The homes: every directory under `/Users` (a home may be a link to where
+/// it is kept) and the caller's `$HOME`, resolved.
+pub(crate) fn homes() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir("/Users")
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    out.extend(std::env::var_os("HOME").map(PathBuf::from));
+    let mut out: Vec<PathBuf> = out
+        .into_iter()
+        .filter(|p| p.is_absolute() && std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+        .filter_map(|p| Some(visible(std::fs::canonicalize(p).ok()?)))
+        .filter(|p| p != Path::new("/"))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Adds to `policy` what the classes' patterns cannot say. The kernel
+/// compares the path a file really has, and the patterns name entries of
+/// `/Users/<name>`: an entry that is a link (`~/.ssh` or `~/.zshrc` kept in
+/// a dotfiles directory) is denied where it leads, and the entries of a home
+/// elsewhere are denied one by one. The names the trust-handoff class has in
+/// every directory are looked up in the homes and at the top of the writable
+/// trees; a link deeper down is not looked for.
+pub(crate) fn add_class_targets(policy: &mut Policy, homes: &[PathBuf]) {
+    use procage_policy::{FsRule, HardDenyClass, presets};
+    let mut found = Vec::new();
+    let mut add = |access, dir: &Path, name: &str, named: bool| {
+        let spelled = dir.join(name);
+        let Ok(path) = AbsPath::new(spelled.as_os_str().as_bytes()) else {
+            return;
+        };
+        // The patterns cover an entry that is where it is named.
+        if let Ok(real) = resolve(&path)
+            && !(named && real.as_bytes().eq_ignore_ascii_case(path.as_bytes()))
+        {
+            found.push(FsRule::new(access, FsTarget::Subpath(real)));
+        }
+    };
+    for (class, access, names) in [
+        (HardDenyClass::Secrets, Access::Hide, presets::SECRETS_HOME),
+        (
+            HardDenyClass::TrustHandoff,
+            Access::Protect,
+            presets::HANDOFF_HOME,
+        ),
+        (
+            HardDenyClass::Persistence,
+            Access::Protect,
+            presets::PERSISTENCE_HOME,
+        ),
+    ] {
+        if policy.waive.contains(&class) {
+            continue;
+        }
+        for home in homes {
+            let known = home.parent() == Some(Path::new("/Users"));
+            for name in names {
+                add(access, home, name, known);
+            }
+        }
+    }
+    if !policy.waive.contains(&HardDenyClass::TrustHandoff) {
+        let trees = policy.fs.iter().filter_map(|r| match &r.target {
+            FsTarget::Subpath(p) if r.access == Access::Write => {
+                Some(Path::new(std::ffi::OsStr::from_bytes(p.as_bytes())))
+            }
+            _ => None,
+        });
+        for dir in homes.iter().map(PathBuf::as_path).chain(trees) {
+            for name in presets::HANDOFF_ANYWHERE {
+                add(Access::Protect, dir, name, true);
+            }
+        }
+    }
+    for rule in found {
+        if !policy.fs.contains(&rule) {
+            policy.fs.push(rule);
+        }
+    }
+}
+
 struct Resolver {
     rewrites: Vec<PathRewrite>,
     links: Vec<AbsPath>,

@@ -440,7 +440,10 @@ impl Cage {
         #[cfg(not(feature = "proxy"))]
         crate::unix::no_proxy(policy)?;
         let store = open_store(policy, options)?;
-        let (resolved, rewrites) = canon::resolve_policy(policy)?;
+        let (mut resolved, rewrites) = canon::resolve_policy(policy)?;
+        let homes = canon::homes();
+        let audited = resolved.clone();
+        canon::add_class_targets(&mut resolved, &homes);
         let mut lower_options = options.lower.clone();
         if violations {
             lower_options = lower_options.with_violations();
@@ -481,7 +484,7 @@ impl Cage {
             pool,
         });
         let facts = Arc::new(facts(policy, options, &plan, &[]));
-        let audit = Arc::new(cage_audit(&resolved, options)?);
+        let audit = Arc::new(cage_audit(&audited, options, &homes)?);
         let explainer = Arc::new(crate::explain::Lazy::new(
             resolved,
             Target::MacOs,
@@ -626,7 +629,10 @@ impl Cage {
         let checked = self
             .prepare(command, args, session, &mut lease)
             .and_then(|prepared| {
-                let run_audit = self.audit.before_spawn().map_err(SpawnError::HardLinks)?;
+                let run_audit = self
+                    .audit
+                    .before_spawn(&args.grants)
+                    .map_err(SpawnError::HardLinks)?;
                 Ok((prepared, run_audit))
             });
         let (prepared, run_audit) = match checked {
@@ -823,7 +829,7 @@ impl Cage {
         match self.prepare(command, args, session, &mut lease) {
             // On success `exec` does not return; the run marker (forking
             // policies) is never searched: there is no handle.
-            Ok(prepared) => match self.audit.before_spawn() {
+            Ok(prepared) => match self.audit.before_spawn(&args.grants) {
                 Ok(_) => prepared.failed(command.exec()),
                 Err(found) => {
                     lease.end(true, true);
@@ -1290,21 +1296,14 @@ fn facts(
 fn cage_audit(
     policy: &Policy,
     options: &CageOptions,
+    homes: &[PathBuf],
 ) -> Result<crate::audit::CageAudit, CageError> {
     use procage_policy::{HardDenyClass, presets};
     use std::os::unix::ffi::OsStrExt;
-    let homes: Vec<PathBuf> = std::fs::read_dir("/Users")
-        .map(|e| {
-            e.flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path())
-                .collect()
-        })
-        .unwrap_or_default();
     let mut class_paths = Vec::new();
     if !policy.waive.contains(&HardDenyClass::Secrets) {
         class_paths.extend(crate::audit::class_paths(
-            &homes,
+            homes,
             presets::SECRETS_HOME,
             &[],
             true,
@@ -1312,7 +1311,7 @@ fn cage_audit(
     }
     if !policy.waive.contains(&HardDenyClass::TrustHandoff) {
         class_paths.extend(crate::audit::class_paths(
-            &homes,
+            homes,
             presets::HANDOFF_HOME,
             &[],
             false,
@@ -1324,7 +1323,7 @@ fn cage_audit(
             .map(PathBuf::from)
             .collect();
         class_paths.extend(crate::audit::class_paths(
-            &homes,
+            homes,
             presets::PERSISTENCE_HOME,
             &system,
             false,
@@ -1337,35 +1336,7 @@ fn cage_audit(
     })
     .map_err(|setting| CageError::Unsupported(Unsupported::Setting { setting }))?;
     let targets = crate::audit::Targets::new(policy, class_paths, sys::uid()).exempting(exempt);
-    let handoff = options.handoff_audit.then(|| {
-        let trees = policy
-            .fs
-            .iter()
-            .filter(|r| r.access == procage_policy::Access::Write)
-            .filter_map(|r| match &r.target {
-                procage_policy::FsTarget::Subpath(p) => {
-                    Some(PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes())))
-                }
-                _ => None,
-            })
-            .collect();
-        let home = homes
-            .iter()
-            .flat_map(|h| presets::HANDOFF_HOME.iter().map(move |r| h.join(r)))
-            .collect();
-        (
-            trees,
-            presets::HANDOFF_ANYWHERE
-                .iter()
-                .map(|n| n.to_string())
-                .collect(),
-            home,
-        )
-    });
     Ok(crate::audit::CageAudit::new(
-        options.link_audit,
-        targets,
-        handoff,
-        options.walk_limit,
+        policy, options, targets, homes,
     ))
 }

@@ -6,7 +6,7 @@
 //! | Token | Matches |
 //! |---|---|
 //! | `*` | any characters within one path component |
-//! | `?` | one character within a component |
+//! | `?` | one byte within a component (a character outside ASCII takes several) |
 //! | `**` | any number of whole components; only as a whole component |
 //! | `\x` | the character `x` literally |
 //!
@@ -189,6 +189,83 @@ impl Glob {
         self.tokens.iter().any(|t| !matches!(t, Token::Literal(_)))
     }
 
+    /// Whether `path` matches, byte for byte.
+    pub fn matches(&self, path: &[u8]) -> bool {
+        self.matched(path, |a, b| a == b)
+    }
+
+    /// Whether `path` matches with ASCII letters in either case, as Seatbelt
+    /// matches every path.
+    pub fn matches_folded(&self, path: &[u8]) -> bool {
+        self.matched(path, |a, b| a.eq_ignore_ascii_case(&b))
+    }
+
+    /// The set of token positions reachable after each byte, so the time is
+    /// linear in the path for one glob.
+    fn matched(&self, path: &[u8], same: impl Fn(u8, u8) -> bool) -> bool {
+        // One step per literal byte or wildcard.
+        enum Step {
+            Byte(u8),
+            Star,
+            Question,
+            AnyDirs,
+            AnyBelow,
+        }
+        let mut steps = Vec::with_capacity(self.source.len());
+        for token in &self.tokens {
+            match token {
+                Token::Literal(c) => {
+                    let mut buf = [0; 4];
+                    steps.extend(c.encode_utf8(&mut buf).bytes().map(Step::Byte));
+                }
+                Token::Star => steps.push(Step::Star),
+                Token::Question => steps.push(Step::Question),
+                Token::AnyDirs => steps.push(Step::AnyDirs),
+                Token::AnyBelow => steps.push(Step::AnyBelow),
+            }
+        }
+        // `at[i]`: the steps before `i` match what was read. A wildcard that
+        // may match nothing passes its position on. `inside[i]`: step `i` is
+        // in the middle of its directories.
+        let len = steps.len();
+        let mut at = alloc::vec![false; len + 1];
+        let mut inside = alloc::vec![false; len + 1];
+        let pass = |at: &mut [bool]| {
+            for i in 0..len {
+                if at[i] && matches!(steps[i], Step::Star | Step::AnyDirs | Step::AnyBelow) {
+                    at[i + 1] = true;
+                }
+            }
+        };
+        at[0] = true;
+        pass(&mut at);
+        for &b in path {
+            let mut next = alloc::vec![false; len + 1];
+            let mut within = alloc::vec![false; len + 1];
+            for (i, step) in steps.iter().enumerate() {
+                match step {
+                    Step::Byte(want) => next[i + 1] |= at[i] && same(*want, b),
+                    Step::Question => next[i + 1] |= at[i] && b != b'/',
+                    Step::Star => next[i] |= at[i] && b != b'/',
+                    // Whole directories, each with its slash.
+                    Step::AnyDirs if at[i] || inside[i] => {
+                        within[i] = true;
+                        next[i + 1] |= b == b'/';
+                    }
+                    // Nothing, or a slash and anything.
+                    Step::AnyBelow if inside[i] || at[i] && b == b'/' => {
+                        within[i] = true;
+                        next[i + 1] = true;
+                    }
+                    Step::AnyDirs | Step::AnyBelow => {}
+                }
+            }
+            pass(&mut next);
+            (at, inside) = (next, within);
+        }
+        at[len]
+    }
+
     /// Like [`Glob::to_sbpl_regex`], with every ASCII letter matched in
     /// either case (`.ssh` becomes `\\.[sS][sS][hH]`), for names on
     /// case-insensitive volumes.
@@ -240,6 +317,14 @@ impl Glob {
         }
         out.push('$');
         out
+    }
+}
+
+impl core::str::FromStr for Glob {
+    type Err = GlobError;
+
+    fn from_str(text: &str) -> Result<Self, GlobError> {
+        Self::new(text)
     }
 }
 
@@ -325,6 +410,48 @@ mod tests {
             Glob::new("/a\nb").unwrap_err(),
             GlobError::ControlCharacter { at: 2 }
         );
+    }
+
+    /// The matcher and the expression the kernel gets name the same paths.
+    #[test]
+    fn the_matcher_agrees_with_the_expression() {
+        use crate::explain::regex::Regex;
+        let globs = [
+            "/w/**/.env",
+            "/**/a",
+            "/w/**",
+            "/w/*",
+            "/w/*.b",
+            "/w/a?b",
+            "/w/**/a/**",
+            "/**",
+            "/w/*/a",
+            "/w/**/*.b/**/c",
+            "/",
+            "/w/é?",
+            "/w/**/a*b*c",
+            r"/w/\*",
+        ];
+        let parts = [
+            "w", "a", ".env", "x.b", "a-b", "aXbYc", "c", "é1", "*", "W", ".ENV", "",
+        ];
+        for source in globs {
+            let glob = Glob::new(source).unwrap();
+            let exact = Regex::new(&glob.to_sbpl_regex()).unwrap();
+            let folded = Regex::new(&glob.to_sbpl_regex_folded()).unwrap();
+            let mut paths = alloc::vec![String::new()];
+            for _ in 0..4 {
+                paths = paths
+                    .iter()
+                    .flat_map(|p| parts.iter().map(move |c| alloc::format!("{p}/{c}")))
+                    .collect();
+                for p in &paths {
+                    let p = p.as_bytes();
+                    assert_eq!(glob.matches(p), exact.is_match(p), "{source} {p:?}");
+                    assert_eq!(glob.matches_folded(p), folded.is_match(p), "{source} {p:?}");
+                }
+            }
+        }
     }
 
     #[test]

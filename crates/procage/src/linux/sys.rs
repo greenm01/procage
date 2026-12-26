@@ -150,15 +150,31 @@ pub(crate) fn open_path(path: &CStr) -> Result<(OwnedFd, bool), i32> {
     }
     // SAFETY: fd is a fresh descriptor we own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let dir = is_dir(fd.as_raw_fd())?;
+    Ok((fd, dir))
+}
+
+/// [`open_path`], refusing a link in any component (`ELOOP`).
+pub(crate) fn open_direct(path: &CStr) -> Result<(OwnedFd, bool), i32> {
+    let fd = open_no_links(path)?;
+    let dir = is_dir(fd.0)?;
+    // SAFETY: a fresh descriptor, whose guard is forgotten here.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd.0) };
+    std::mem::forget(fd);
+    Ok((owned, dir))
+}
+
+/// Whether `fd` is a directory.
+fn is_dir(fd: c_int) -> Result<bool, i32> {
     // SAFETY: fstat fills a zeroed struct on our stack.
     let st = unsafe {
         let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd.as_raw_fd(), &raw mut st) != 0 {
+        if libc::fstat(fd, &raw mut st) != 0 {
             return Err(errno());
         }
         st
     };
-    Ok((fd, st.st_mode & libc::S_IFMT == libc::S_IFDIR))
+    Ok(st.st_mode & libc::S_IFMT == libc::S_IFDIR)
 }
 
 /// Creates `path` as an empty regular file with mode `0600` (less the
@@ -425,16 +441,15 @@ fn syscall_fd(rc: c_long) -> Result<Fd, i32> {
 }
 
 /// `path` as an `O_PATH` descriptor, resolved without following a link in
-/// any component (`ELOOP` otherwise), that must be the object `id`
-/// (`ESTALE` otherwise).
-fn open_planned(path: &CStr, id: Identity) -> Result<Fd, i32> {
+/// any component (`ELOOP` otherwise).
+fn open_no_links(path: &CStr) -> Result<Fd, i32> {
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
         mode: 0,
         resolve: RESOLVE_NO_SYMLINKS,
     };
     // SAFETY: openat2 with a NUL-terminated path and a struct on our stack.
-    let fd = syscall_fd(unsafe {
+    syscall_fd(unsafe {
         libc::syscall(
             libc::SYS_openat2,
             libc::AT_FDCWD,
@@ -442,7 +457,12 @@ fn open_planned(path: &CStr, id: Identity) -> Result<Fd, i32> {
             &raw const how,
             std::mem::size_of::<OpenHow>(),
         )
-    })?;
+    })
+}
+
+/// [`open_no_links`], of the object `id` (`ESTALE` otherwise).
+fn open_planned(path: &CStr, id: Identity) -> Result<Fd, i32> {
+    let fd = open_no_links(path)?;
     // SAFETY: fstat fills a zeroed struct on our stack.
     let st = unsafe {
         let mut st: libc::stat = std::mem::zeroed();
@@ -467,7 +487,8 @@ fn set_attrs(mount: &Fd, attrs: u64) -> Result<(), i32> {
         propagation: 0,
         userns_fd: 0,
     };
-    let flags = libc::AT_EMPTY_PATH;
+    // The mounts below too: the tree is a clone with all of them.
+    let flags = libc::AT_EMPTY_PATH | libc::AT_RECURSIVE;
     // SAFETY: mount_setattr on a descriptor we own, an empty path and a
     // struct on our stack.
     let rc = unsafe {
@@ -498,8 +519,8 @@ fn attach(mount: &Fd, target: &Fd) -> Result<(), i32> {
     check(rc).map(drop)
 }
 
-/// A clone of the tree at `source`, its top mount's flags set, attached over
-/// `target`.
+/// A clone of the tree at `source`, the flags set on every mount in it,
+/// attached over `target`.
 fn bind_planned(source: &Fd, target: &Fd, attrs: u64) -> Result<(), i32> {
     let flags = OPEN_TREE_CLONE as c_ulong
         | libc::O_CLOEXEC as c_ulong
@@ -508,7 +529,6 @@ fn bind_planned(source: &Fd, target: &Fd, attrs: u64) -> Result<(), i32> {
     // SAFETY: open_tree on a descriptor we own and an empty path.
     let rc = unsafe { libc::syscall(libc::SYS_open_tree, source.0, c"".as_ptr(), flags) };
     let tree = syscall_fd(rc)?;
-    // The top mount's flags, as a bind remount set them before.
     set_attrs(&tree, attrs)?;
     attach(&tree, target)
 }
@@ -576,6 +596,116 @@ fn make(m: &ChildMount) -> Result<(), i32> {
             ..
         } => tmpfs_planned(&open_planned(target, *target_id)?, mode, *attrs),
     }
+}
+
+/// How often the init looks whether every cover is in place, in nanoseconds.
+const KEEP_EVERY: libc::c_long = 200_000_000;
+
+/// How soon it looks again while a file is being replaced.
+const KEEP_SOON: libc::c_long = 50_000;
+
+/// The mount table of the calling process, whose changes `poll` reports.
+fn open_mountinfo() -> Result<Fd, i32> {
+    // SAFETY: open with a NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/mountinfo".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    syscall_fd(c_long::from(fd))
+}
+
+/// Whether the object at `fd` is the root of a mount; `None` where the
+/// kernel does not say.
+fn mount_root(fd: &Fd) -> Option<bool> {
+    const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+    // `struct statx`: `stx_attributes` is its second word, and
+    // `stx_attributes_mask` its eighth.
+    let mut st = [0u64; 32];
+    // SAFETY: statx on a descriptor we own and an empty path, into 256
+    // bytes on this frame, the size of the struct.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd.0,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            0u32,
+            st.as_mut_ptr(),
+        )
+    };
+    (rc == 0 && st[7] & STATX_ATTR_MOUNT_ROOT != 0).then(|| st[1] & STATX_ATTR_MOUNT_ROOT != 0)
+}
+
+/// How a cover stands after a look at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// In place, or with nothing to cover until a file is there.
+    Yes,
+    /// The file is being replaced at this moment: look again at once. The
+    /// kernel takes the mount off just before it gives the name away.
+    Soon,
+    /// It cannot be put back, and it must hold.
+    Lost,
+}
+
+/// Covers `m`'s name again if whatever is there now is bare.
+fn keep(m: &ChildMount) -> Kept {
+    let (target, hides, attrs) = match m {
+        ChildMount::Bind {
+            source,
+            target,
+            attrs,
+            ..
+        } => (target, source != target, *attrs),
+        // The run's own `/dev/shm`.
+        ChildMount::Tmpfs { mode, .. } if mode.to_bytes() != b"000" => return Kept::Yes,
+        ChildMount::Tmpfs { target, attrs, .. } => (target, true, *attrs),
+    };
+    let result = (|| {
+        let fd = match open_no_links(target) {
+            Ok(fd) => fd,
+            Err(libc::ENOENT | libc::ENOTDIR) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if mount_root(&fd).ok_or(libc::ENOSYS)? {
+            return Ok(());
+        }
+        if !hides {
+            return bind_planned(&fd, &fd, attrs);
+        }
+        if is_dir(fd.0)? {
+            return tmpfs_planned(&fd, c"000", attrs);
+        }
+        bind_planned(&open_no_links(c"/dev/null")?, &fd, attrs)
+    })();
+    // A name in any directory may lead elsewhere once the child moved the
+    // directory above it: nothing the class covers is there any more.
+    match result {
+        Ok(()) => Kept::Yes,
+        // From the attach: the file opened has lost its name since.
+        Err(libc::ENOENT) => Kept::Soon,
+        Err(_) if !hides && m.optional().is_some() => Kept::Yes,
+        Err(_) => Kept::Lost,
+    }
+}
+
+/// Enters the working directory again by its path. The directory the
+/// process is in belongs to the mount it was entered through: under a cover,
+/// relative paths would pass beneath it.
+fn enter_again() -> Result<(), i32> {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: getcwd writes at most the buffer's length into it.
+    let rc = unsafe { libc::syscall(libc::SYS_getcwd, path.as_mut_ptr(), path.len()) };
+    // A directory that was removed, or lies outside the root, has no path a
+    // cover could be on.
+    if rc < 0 && errno() == libc::ENOENT || rc >= 0 && path[0] != b'/' {
+        return Ok(());
+    }
+    check(rc)?;
+    // SAFETY: getcwd left a NUL-terminated path in the buffer.
+    check_int(unsafe { libc::chdir(path.as_ptr().cast()) })
 }
 
 /// The namespaces and mounts of a T1 child.
@@ -675,6 +805,22 @@ fn reset_ignored_signals() -> Result<(), i32> {
         check_int(rc)?;
     }
     Ok(())
+}
+
+/// Sets every signal that is not ignored to its default action.
+fn reset_handlers() {
+    for sig in 1..SIGNALS {
+        if signal_ignored(sig) {
+            continue;
+        }
+        // SAFETY: an all-zero sigaction is a valid value to fill in.
+        let mut default: libc::sigaction = unsafe { std::mem::zeroed() };
+        default.sa_sigaction = libc::SIG_DFL;
+        // SAFETY: sigaction reads a struct on our stack. It refuses `SIGKILL`,
+        // `SIGSTOP` and the numbers the C library reserves for itself, none
+        // of which holds a handler of the caller's.
+        unsafe { libc::sigaction(sig, &raw const default, std::ptr::null_mut()) };
+    }
 }
 
 /// Whether `sig` is ignored in the calling process. A number the C library
@@ -1443,7 +1589,7 @@ fn raw_fork() -> Result<libc::pid_t, i32> {
 }
 
 /// Closes every descriptor but those in `keep` (negative: none).
-fn close_all_but(keep: [c_int; 3]) {
+fn close_all_but(keep: [c_int; 4]) {
     let mut sorted = keep;
     sorted.sort_unstable();
     let kept = |fd: c_int| keep.contains(&fd);
@@ -1516,7 +1662,11 @@ fn proc_self_pid() -> Result<libc::pid_t, i32> {
 /// the init ever returns; a failure before the program's process exists is
 /// returned by the init (std reports it to the parent), and the waiter,
 /// finding no status, kills itself. System calls only.
-fn enter_pid_namespace(caller: libc::pid_t, forward: bool) -> Result<(), i32> {
+fn enter_pid_namespace(
+    caller: libc::pid_t,
+    forward: bool,
+    mounts: &[ChildMount],
+) -> Result<(), i32> {
     // SAFETY: pidfd_open with integers; -1 where it is refused.
     let watch = unsafe { libc::syscall(libc::SYS_pidfd_open, c_long::from(caller), 0) } as c_int;
     // Still the caller's child: the descriptor is the caller's, not a
@@ -1536,6 +1686,11 @@ fn enter_pid_namespace(caller: libc::pid_t, forward: bool) -> Result<(), i32> {
         check_int(unsafe { libc::pipe2(passed.as_mut_ptr(), libc::O_CLOEXEC) })?;
     }
     let [forwarded, forward] = passed;
+    // The init's notice of a changed mount table.
+    let table = open_mountinfo()?;
+    // Neither the waiter nor the init runs `execve`, so a handler of the
+    // caller's would run in them.
+    reset_handlers();
     if raw_fork()? > 0 {
         waiter(read, forward)
     }
@@ -1562,7 +1717,7 @@ fn enter_pid_namespace(caller: libc::pid_t, forward: bool) -> Result<(), i32> {
     }
     let program = raw_fork()?;
     if program > 0 {
-        init(write, program, watch, forwarded)
+        init(write, program, watch, forwarded, mounts, table.0)
     }
     // SAFETY: closing descriptors this sequence created.
     unsafe {
@@ -1608,8 +1763,26 @@ extern "C" fn on_child(_: c_int) {}
 /// program when the waiter, at the other end, is gone before that. It exits
 /// when no process is left, when the caller (`watch`, a process file
 /// descriptor) exits, or, without `watch`, right after the report.
-fn init(report: c_int, program: libc::pid_t, watch: c_int, mut forwarded: c_int) -> ! {
-    close_all_but([report, watch, forwarded]);
+///
+/// It also keeps the run's `mounts`. A mount hangs on the file it covers, so
+/// a process outside the run that replaces the file (`git config`, an
+/// editor, a rotated credential) takes the cover off inside the run too, and
+/// the new file lies bare. The kernel reports the change of the mount table
+/// at once (`table`), and the init covers the name again. A file moved away
+/// and made anew changes no mount, so the names are looked at every
+/// [`KEEP_EVERY`] as well. A hidden path, or one the policy protects, that
+/// cannot be covered again ends the run.
+fn init(
+    report: c_int,
+    program: libc::pid_t,
+    watch: c_int,
+    mut forwarded: c_int,
+    mounts: &[ChildMount],
+    table: c_int,
+) -> ! {
+    close_all_but([report, watch, forwarded, table]);
+    let after = |tv_nsec| libc::timespec { tv_sec: 0, tv_nsec };
+    let mut look = after(KEEP_EVERY);
     // `SIGCHLD` is blocked except inside `ppoll`, so an exit between the
     // reaping and the wait is never missed.
     // SAFETY: an all-zero sigaction is a valid value to fill in.
@@ -1657,24 +1830,49 @@ fn init(report: c_int, program: libc::pid_t, watch: c_int, mut forwarded: c_int)
             (watch, libc::POLLIN),
             (forwarded, libc::POLLIN),
             (waiter, 0),
+            (table, libc::POLLPRI),
         ]
         .map(|(fd, events)| libc::pollfd {
             fd,
             events,
             revents: 0,
         });
-        // SAFETY: ppoll reads three structs (ignored for a negative
-        // descriptor) and a signal mask on this frame; no timeout.
+        // SAFETY: ppoll reads four structs (ignored for a negative
+        // descriptor), a timeout and a signal mask on this frame.
         let n = unsafe {
             libc::syscall(
                 libc::SYS_ppoll,
                 fds.as_mut_ptr(),
-                3 as c_ulong,
-                std::ptr::null::<libc::timespec>(),
+                4 as c_ulong,
+                if mounts.is_empty() {
+                    std::ptr::null()
+                } else {
+                    &raw const look
+                },
                 &raw const none,
                 8usize,
             )
         };
+        if n == 0 || n > 0 && fds[3].revents != 0 {
+            let mut worst = Kept::Yes;
+            for m in mounts {
+                match keep(m) {
+                    Kept::Yes => {}
+                    Kept::Soon if worst == Kept::Lost => {}
+                    other => worst = other,
+                }
+            }
+            look = after(if worst == Kept::Soon {
+                KEEP_SOON
+            } else {
+                KEEP_EVERY
+            });
+            if worst == Kept::Lost {
+                // SAFETY: kill takes integers; from the init, -1 is every
+                // other process of the namespace.
+                unsafe { libc::kill(-1, libc::SIGKILL) };
+            }
+        }
         if n > 0 && fds[0].revents != 0 {
             // The caller is gone: so is the run.
             // SAFETY: leave without running any destructor.
@@ -1722,7 +1920,7 @@ fn init(report: c_int, program: libc::pid_t, watch: c_int, mut forwarded: c_int)
 /// instead, which sends it to the program's group: `kill(child.id(), sig)`
 /// reaches the program as without a namespace.
 fn waiter(report: c_int, forward: c_int) -> ! {
-    close_all_but([report, forward, -1]);
+    close_all_but([report, forward, -1, -1]);
     PASS_ON.store(forward, std::sync::atomic::Ordering::Relaxed);
     for sig in 1..SIGNALS {
         if matches!(
@@ -1862,6 +2060,21 @@ impl ChildPlan {
                 .and_then(|()| write_file(c"/proc/self/uid_map", &iso.uid_map))
                 .and_then(|()| write_file(c"/proc/self/gid_map", &iso.gid_map))
                 .map_err(|e| fail(steps::ID_MAP, e))?;
+            // Before the namespace's init starts, which keeps them.
+            mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
+                .map_err(|e| fail(steps::MOUNTS, e))?;
+            for m in iso.mounts.iter() {
+                match make(m) {
+                    // A removed cover's name may be gone or taken by
+                    // another file or link: nothing is left to cover.
+                    Err(libc::ENOENT | libc::ESTALE | libc::ELOOP) if m.removed() => {}
+                    Err(libc::ENOENT) if m.optional().is_some() => {
+                        return Err(fail(steps::MOUNTS, libc::ESTALE));
+                    }
+                    r => r.map_err(|e| fail(steps::MOUNTS, e))?,
+                }
+            }
+            enter_again().map_err(|e| fail(steps::MOUNTS, e))?;
             if pid_namespace {
                 // The program leaves the waiter's group (below) unless it
                 // keeps the caller's or leads the session already: then a
@@ -1870,7 +2083,8 @@ impl ChildPlan {
                     self.session,
                     Session::New | Session::Group | Session::Terminal
                 );
-                enter_pid_namespace(parent, forward).map_err(|e| fail(steps::NAMESPACES, e))?;
+                enter_pid_namespace(parent, forward, &iso.mounts)
+                    .map_err(|e| fail(steps::NAMESPACES, e))?;
                 own_pid = Some(proc_self_pid().map_err(|e| fail(steps::NAMESPACES, e))?);
                 parent = 1;
                 if let Some(introduce) = &mut iso.introduce {
@@ -1889,19 +2103,6 @@ impl ChildPlan {
                 check_int(rc).map_err(|e| fail(steps::SESSION, e))?;
                 if self.session == Session::Terminal {
                     controlling_terminal().map_err(|e| fail(steps::SESSION, e))?;
-                }
-            }
-            mount(None, c"/", None, libc::MS_REC | libc::MS_PRIVATE, None)
-                .map_err(|e| fail(steps::MOUNTS, e))?;
-            for m in iso.mounts.iter() {
-                match make(m) {
-                    // A removed cover's name may be gone or taken by
-                    // another file or link: nothing is left to cover.
-                    Err(libc::ENOENT | libc::ESTALE | libc::ELOOP) if m.removed() => {}
-                    Err(libc::ENOENT) if m.optional().is_some() => {
-                        return Err(fail(steps::MOUNTS, libc::ESTALE));
-                    }
-                    r => r.map_err(|e| fail(steps::MOUNTS, e))?,
                 }
             }
         }
@@ -2022,8 +2223,7 @@ impl ChildPlan {
     #[must_use]
     pub(crate) fn install(self, command: &mut std::process::Command) -> crate::unix::Installed {
         use std::os::unix::process::CommandExt;
-        let mut plan = self;
-        let (installed, spent) = crate::unix::Installed::new();
+        let (installed, run) = crate::unix::Installed::new(self, ChildPlan::run);
         // SAFETY: `run` issues only system calls (sigaction, setsid or setpgid, prctl,
         // getppid, unshare, open/write/close on /proc/self, with a PID
         // namespace readlinkat, pipe2, pidfd_open, sendmsg, clone, poll, close_range or close,
@@ -2032,11 +2232,11 @@ impl ChildPlan {
         // move_mount and close, with a proxy socket/ioctl/bind/listen/sendmsg/close,
         // capset, setrlimit, close_range or fcntl, getrlimit,
         // landlock_restrict_self, seccomp, with a supervisor pipe2, sendmsg
-        // and close). Everything it reads was
-        // allocated in the parent and is owned by the closure; the spent
-        // check is an atomic load.
+        // and close; getcwd, chdir and statx for the mounts). Everything it
+        // reads was allocated in the parent and is kept by the guard; taking
+        // it is one atomic operation.
         unsafe {
-            command.pre_exec(move || if spent() { Ok(()) } else { plan.run() });
+            command.pre_exec(run);
         }
         installed
     }

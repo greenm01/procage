@@ -217,6 +217,19 @@ pub const HANDOFF_ANYWHERE: &[&str] = &[
     ".devcontainer.json",
 ];
 
+/// Where agents keep their git worktrees, inside a directory
+/// [`HANDOFF_ANYWHERE`] names. Each entry is a checkout like any other, and a
+/// usual workspace: it is not the class's, the names inside it are. The
+/// directories themselves are.
+///
+/// Sources: Claude Code (`.claude/worktrees/<name>`), Codex
+/// (`$CODEX_HOME/worktrees`), Cursor (`~/.cursor/worktrees`). opencode needs
+/// no entry: its default, `~/.local/share/opencode/worktree/<project>/<name>`
+/// (2.6.7), lies in no directory a class names. A `worktree.directory` set
+/// inside `.opencode` stays the class's.
+pub const AGENT_WORKTREES: &[&str] =
+    &[".claude/worktrees", ".codex/worktrees", ".cursor/worktrees"];
+
 /// Trust-handoff paths, relative to each home. A tool's
 /// home directory that also holds sessions, logs or packages is named by
 /// the entries that start programs, so the per-spawn link check stays
@@ -407,12 +420,46 @@ fn anywhere(name: &str) -> Glob {
     glob(&format!("/**/{}/**", literal(name)))
 }
 
-/// The patterns of a data-driven class (empty for the other classes).
+/// The directory of [`AGENT_WORKTREES`] inside `name`, as its last component.
+pub(crate) fn worktrees_of(name: &str) -> Option<&'static str> {
+    AGENT_WORKTREES
+        .iter()
+        .find_map(|d| d.strip_prefix(name)?.strip_prefix('/'))
+}
+
+/// The directories inside the names of a data-driven class that hold what
+/// the class names and are not named themselves, as patterns: in a home,
+/// `.config` for `.config/git`. Of the names in any directory only `.cargo`
+/// is one: `.github` and `.config` come with packages and checkouts, which
+/// tools make, move and remove whole.
+pub(crate) fn holders(class: HardDenyClass) -> Vec<Glob> {
+    let (names, any): (&[&str], &[&str]) = match class {
+        HardDenyClass::Secrets => (SECRETS_HOME, &[]),
+        HardDenyClass::TrustHandoff => (HANDOFF_HOME, &[".cargo"]),
+        HardDenyClass::Persistence => (PERSISTENCE_HOME, &[]),
+        _ => (&[], &[]),
+    };
+    let mut dirs: Vec<&str> = names
+        .iter()
+        .flat_map(|name| name.match_indices('/').map(|(at, _)| &name[..at]))
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs.iter()
+        .map(|d| glob(&format!("/Users/*/{}", literal(d))))
+        .chain(any.iter().map(|d| glob(&format!("/**/{}", literal(d)))))
+        .collect()
+}
+
+/// The patterns of a data-driven class (empty for the other classes). The
+/// names that hold [`AGENT_WORKTREES`] are not among them: no glob says "all
+/// of it but".
 pub fn patterns(class: HardDenyClass) -> Vec<Glob> {
     match class {
         HardDenyClass::Secrets => SECRETS_HOME.iter().map(|r| home(r)).collect(),
         HardDenyClass::TrustHandoff => HANDOFF_ANYWHERE
             .iter()
+            .filter(|n| worktrees_of(n).is_none())
             .map(|n| anywhere(n))
             .chain(
                 HANDOFF_GIT_CONTROL
@@ -458,6 +505,7 @@ pub fn linux_class_paths(class: HardDenyClass) -> Option<ClassPaths> {
             hide: true,
             home: strings(SECRETS_HOME_LINUX),
             anywhere: Vec::new(),
+            worktrees: Vec::new(),
             system: Vec::new(),
             pin_git: false,
         },
@@ -466,6 +514,7 @@ pub fn linux_class_paths(class: HardDenyClass) -> Option<ClassPaths> {
             hide: false,
             home: strings(HANDOFF_HOME),
             anywhere: strings(HANDOFF_ANYWHERE),
+            worktrees: strings(AGENT_WORKTREES),
             system: Vec::new(),
             pin_git: true,
         },
@@ -474,6 +523,7 @@ pub fn linux_class_paths(class: HardDenyClass) -> Option<ClassPaths> {
             hide: false,
             home: strings(PERSISTENCE_HOME_LINUX),
             anywhere: Vec::new(),
+            worktrees: Vec::new(),
             system: system(PERSISTENCE_SYSTEM_LINUX),
             pin_git: false,
         },

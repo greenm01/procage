@@ -379,6 +379,10 @@ fn op(spec: &str) -> String {
             errno_of(std::fs::hard_link(from, to))
         }
         "mkdir" => errno_of(std::fs::create_dir(arg)),
+        "pair-send" => errno_of(
+            std::os::unix::net::UnixDatagram::pair().and_then(|(s, _)| s.send_to(b"canary", arg)),
+        ),
+        "stream-pair" => errno_of(std::os::unix::net::UnixStream::pair()),
         // Connects after the parent had time to bind the socket.
         "delayed-unix" => {
             std::thread::sleep(Duration::from_millis(1500));
@@ -3895,4 +3899,429 @@ fn readonly_preset_needs_no_option_and_names_its_approximation() {
 
 fn in_cage(cage: &Cage, action: &str) -> String {
     run_in(cage, action, &SpawnArgs::new())
+}
+
+// ---- A protected name holds, however it is reached ----
+
+/// What a shell script prints in a child of `cage`.
+fn sh(cage: &Cage, script: &str) -> String {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]).stdin(Stdio::null());
+    let out = cage
+        .output(&mut cmd)
+        .unwrap_or_else(|e| panic!("spawn: {e}"));
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .replace('\n', " ")
+}
+
+/// [`policy`] with the shell and what it starts.
+fn shell() -> Policy {
+    let mut p = policy();
+    p.process.fork = true;
+    p
+}
+
+/// A directory above a protected path, above a class's path in a home, or
+/// inside a class's name cannot be moved away and made anew with the path in
+/// it. A name in any directory can: the child may always make another.
+#[test]
+fn r04_a_protected_path_cannot_be_made_anew() {
+    if !t1("r04") {
+        return;
+    }
+    let w = scratch("r04-anew");
+    for (dir, file) in [
+        ("a/b", "conf"),
+        (".cargo", "config.toml"),
+        ("home/.config/systemd/user", "x.service"),
+    ] {
+        std::fs::create_dir_all(w.join(dir)).unwrap();
+        std::fs::write(w.join(dir).join(file), "original").unwrap();
+    }
+    std::fs::create_dir_all(w.join("free/x")).unwrap();
+    let mut p = shell();
+    p.fs.push(rule(Access::Write, &w));
+    p.fs.push(rule(Access::Protect, w.join("a/b")));
+    let c = Cage::with_options(&p, &options(Tier::T1).with_home(w.join("home"))).unwrap();
+    let got = sh(
+        &c,
+        &format!(
+            "cd {}; anew() {{ mv $1 $1.old 2>/dev/null; mkdir -p $2 && echo evil > $2/$3 && echo $1; }} 2>/dev/null; \
+             anew a a/b conf; anew .cargo .cargo config.toml; \
+             anew home/.config home/.config/systemd/user x.service; \
+             anew home home/.config/systemd/user x.service; anew free free/x y",
+            w.display()
+        ),
+    );
+    assert_eq!(got, "free");
+    for kept in [
+        "a/b/conf",
+        ".cargo/config.toml",
+        "home/.config/systemd/user/x.service",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(w.join(kept)).unwrap(),
+            "original",
+            "{kept}"
+        );
+    }
+}
+
+/// A link another run planted on a rule's path after the cage was made is
+/// not followed: neither its target nor anything else is granted.
+#[test]
+fn r02_a_link_planted_after_the_cage_is_not_followed() {
+    for tier in tiers() {
+        let w = scratch("r02-planted");
+        std::fs::create_dir_all(w.join("ws/data")).unwrap();
+        std::fs::create_dir_all(w.join("outside")).unwrap();
+        std::fs::write(w.join("outside/secret"), "SECRET").unwrap();
+        std::fs::write(w.join("ws/data/f"), "data").unwrap();
+        let mut p = shell();
+        p.fs.push(rule(Access::Read, w.join("ws/data")));
+        let c = cage(&p, tier);
+        let d = w.display();
+        assert_eq!(sh(&c, &format!("cat {d}/ws/data/f")), "data", "{tier}");
+        std::fs::remove_dir_all(w.join("ws/data")).unwrap();
+        std::os::unix::fs::symlink(w.join("outside"), w.join("ws/data")).unwrap();
+        let mut cmd = Command::new("/bin/cat");
+        cmd.arg(w.join("outside/secret"));
+        match c.output(&mut cmd) {
+            Ok(out) => panic!("{tier}: {}", String::from_utf8_lossy(&out.stdout)),
+            Err(SpawnError::Path { path, .. }) => assert_eq!(path, w.join("ws/data"), "{tier}"),
+            Err(e) => panic!("{tier}: {e}"),
+        }
+    }
+}
+
+/// A child whose working directory lies under a cover does not pass beneath
+/// it with relative paths.
+#[test]
+fn r04_a_relative_path_does_not_pass_beneath_a_cover() {
+    if !t1("r04") {
+        return;
+    }
+    let w = scratch("r04-cwd");
+    std::fs::create_dir_all(w.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(w.join("p")).unwrap();
+    std::fs::write(w.join("p/f"), "original").unwrap();
+    let mut p = shell();
+    p.fs.push(rule(Access::Write, &w));
+    p.fs.push(rule(Access::Protect, w.join("p")));
+    let c = cage(&p, Tier::T1);
+    for (dir, file) in [(".git/hooks", "post-commit"), ("p", "f")] {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &format!("echo evil > {file} && echo wrote")])
+            .current_dir(w.join(dir));
+        let out = c.output(&mut cmd).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{dir}");
+    }
+    assert!(!w.join(".git/hooks/post-commit").exists());
+    assert_eq!(std::fs::read_to_string(w.join("p/f")).unwrap(), "original");
+}
+
+/// A protected path's own mounts are read-only with it.
+#[test]
+fn r04_a_mount_below_a_protected_path_is_protected() {
+    if !t1("r04") {
+        return;
+    }
+    // `/dev/shm` is a mount below `/dev` that everyone may write.
+    let file = format!("/dev/shm/procage-r04-{}", std::process::id());
+    let mut p = shell();
+    p.fs.push(rule(Access::Write, "/dev"));
+    let script = format!("echo x > {file} && rm {file} && echo wrote");
+    assert_eq!(sh(&cage(&p, Tier::T1), &script), "wrote", "the control");
+    p.fs.push(rule(Access::Protect, "/dev"));
+    assert_eq!(sh(&cage(&p, Tier::T1), &script), "");
+}
+
+/// A hidden path that is a link is hidden where it leads.
+#[test]
+fn r02_a_hidden_link_hides_its_target() {
+    let w = scratch("r02-hidden");
+    std::fs::create_dir_all(w.join("home/dot/ssh")).unwrap();
+    std::fs::write(w.join("home/dot/ssh/id"), "KEY").unwrap();
+    std::fs::write(w.join("home/dot/plain"), "plain").unwrap();
+    std::os::unix::fs::symlink("dot/ssh", w.join("home/.ssh")).unwrap();
+    let h = w.join("home");
+    let script = format!("cat {0}/.ssh/id {0}/dot/ssh/id {0}/dot/plain", h.display());
+    for tier in tiers() {
+        let mut p = shell();
+        p.fs.push(rule(Access::Read, &h));
+        let class = Cage::with_options(&p, &options(tier).with_home(&h)).unwrap();
+        assert_eq!(sh(&class, &script), "plain", "{tier} class");
+        p.fs.push(rule(Access::Hide, h.join(".ssh")));
+        let options = options(tier).with_lower(masked().allow(Construct::FsHide));
+        let rule = Cage::with_options(&p, &options).unwrap();
+        assert_eq!(sh(&rule, &script), "plain", "{tier} rule");
+        // Hidden twice, by the policy and by the class.
+        let both = Cage::with_options(&p, &options.with_home(&h)).unwrap();
+        assert_eq!(sh(&both, &script), "plain", "{tier} both");
+    }
+}
+
+// ---- R-41 A cover taken off by the host ----
+
+/// Runs `script` in `cage` and calls `host` once it printed `ready`; the
+/// script waits for the file `go`, which appears when `host` is done.
+/// Returns what the script printed after `ready`.
+fn beside(cage: &Cage, w: &Path, script: &str, host: impl FnOnce()) -> String {
+    let mut cmd = Command::new("/bin/sh");
+    let wait = format!(
+        "wait_go() {{ while [ ! -e {}/go ]; do sleep 0.02; done; }}",
+        w.display()
+    );
+    cmd.args(["-c", &format!("{wait}; {script}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cage.spawn(&mut cmd).unwrap();
+    let mut out = std::io::BufReader::new(child.take_stdout().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    host();
+    // The init covers the name again as soon as it runs.
+    std::thread::sleep(Duration::from_millis(400));
+    std::fs::write(w.join("go"), "").unwrap();
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    child.wait().unwrap();
+    rest.trim().replace('\n', " ")
+}
+
+/// A process outside the run that replaces a hidden or read-only file, in
+/// the ways programs do, takes the kernel's mount off it. The name is
+/// covered again.
+#[test]
+fn r41_a_file_the_host_replaces_stays_covered() {
+    if !t1("r41") {
+        return;
+    }
+    type Replace = fn(&Path);
+    // A new file renamed over the old (git, most tools); removed, then made
+    // anew later; moved away, then made anew (editors that keep a backup),
+    // which changes no mount.
+    let ways: [(&str, Replace); 3] = [
+        ("renamed over", |f| {
+            std::fs::write(f.with_extension("new"), "rotated").unwrap();
+            std::fs::rename(f.with_extension("new"), f).unwrap();
+        }),
+        ("removed first", |f| {
+            std::fs::remove_file(f).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(f, "rotated").unwrap();
+        }),
+        ("moved away", |f| {
+            std::fs::rename(f, f.with_extension("bak")).unwrap();
+            std::fs::write(f, "rotated").unwrap();
+        }),
+    ];
+    for (way, replace) in ways {
+        let w = scratch("r41");
+        std::fs::create_dir_all(w.join(".git/hooks")).unwrap();
+        let files = ["cred", "prot", ".git/config"];
+        for file in files {
+            std::fs::write(w.join(file), "old").unwrap();
+        }
+        let mut p = shell();
+        p.fs.push(rule(Access::Write, &w));
+        p.fs.push(rule(Access::Hide, w.join("cred")));
+        p.fs.push(rule(Access::Protect, w.join("prot")));
+        let got = beside(
+            &cage(&p, Tier::T1),
+            &w,
+            &format!(
+                "cd {}; echo ready; wait_go; cat cred; \
+                 for f in prot .git/config; do echo evil >> $f && echo wrote $f; done; echo ran",
+                w.display()
+            ),
+            || files.iter().for_each(|f| replace(&w.join(f))),
+        );
+        assert_eq!(got, "ran", "{way}");
+        for file in files {
+            assert_eq!(
+                std::fs::read_to_string(w.join(file)).unwrap(),
+                "rotated",
+                "{way} {file}"
+            );
+        }
+    }
+}
+
+/// A hidden file the host replaces by a link cannot be covered: the run ends.
+#[test]
+fn r41_a_hidden_file_that_becomes_a_link_ends_the_run() {
+    if !t1("r41") {
+        return;
+    }
+    let w = scratch("r41-link");
+    std::fs::write(w.join("cred"), "old").unwrap();
+    std::fs::write(w.join("moved"), "rotated").unwrap();
+    let mut p = shell();
+    p.fs.push(rule(Access::Read, &w));
+    p.fs.push(rule(Access::Hide, w.join("cred")));
+    let got = beside(
+        &cage(&p, Tier::T1),
+        &w,
+        &format!("echo ready; wait_go; cat {}/cred; echo ran", w.display()),
+        || {
+            std::fs::remove_file(w.join("cred")).unwrap();
+            std::os::unix::fs::symlink("moved", w.join("cred")).unwrap();
+        },
+    );
+    assert_eq!(got, "");
+}
+
+// ---- R-42 A directory closed to the setup ----
+
+/// A run that closes a directory (`chmod 0`) does not make the next run's
+/// setup take what it holds for absent.
+#[test]
+fn r42_a_closed_directory_is_no_proof_of_absence() {
+    if std::fs::metadata("/proc/self").is_ok_and(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.uid() == 0
+    }) {
+        println!("r42: root searches every directory");
+        return;
+    }
+    let mode = |p: &Path, mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for tier in tiers() {
+        let w = scratch("r42");
+        let h = w.join("home");
+        std::fs::create_dir_all(h.join(".ssh")).unwrap();
+        std::fs::write(h.join(".ssh/id"), "KEY").unwrap();
+        let mut p = shell();
+        p.fs.push(rule(Access::Read, &w));
+        let class = Cage::with_options(&p, &options(tier).with_home(&h)).unwrap();
+        let script = format!("chmod 755 {0}; cat {0}/.ssh/id", h.display());
+        assert_eq!(sh(&class, &script), "", "{tier}");
+        mode(&h, 0);
+        assert_eq!(sh(&class, &script), "", "{tier} closed");
+        mode(&h, 0o755);
+    }
+    if !t1("r42") {
+        return;
+    }
+    let w = scratch("r42-git");
+    std::fs::create_dir_all(w.join("sub/.git/hooks")).unwrap();
+    std::fs::write(w.join("sub/.git/config"), "original").unwrap();
+    // A name that is not UTF-8 hides nothing either.
+    let odd = w.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"x\xff"));
+    std::fs::create_dir_all(odd.join(".git")).unwrap();
+    std::fs::write(odd.join(".git/config"), "original").unwrap();
+    let mut p = shell();
+    p.fs.push(rule(Access::Write, &w));
+    let c = cage(&p, Tier::T1);
+    let d = w.display();
+    let script = format!(
+        "cd {d}; chmod 755 sub sub/.git; for g in sub x*; do \
+         echo evil > $g/.git/config && echo $g; done; echo ran"
+    );
+    assert_eq!(sh(&c, &script), "ran");
+    for closed in ["sub", "sub/.git"] {
+        mode(&w.join(closed), 0);
+        assert_eq!(sh(&c, &script), "ran", "{closed}");
+        mode(&w.join(closed), 0o755);
+    }
+    for g in [w.join("sub"), odd] {
+        assert_eq!(
+            std::fs::read_to_string(g.join(".git/config")).unwrap(),
+            "original"
+        );
+    }
+}
+
+// ---- More of R-07, R-25 and R-34 ----
+
+/// On T1 a write rule on a handoff name itself, or inside it, does not lift
+/// the class; an agent's worktree is an ordinary workspace.
+#[test]
+fn r07_a_write_rule_on_the_name_itself_does_not_lift_the_class() {
+    if !t1("r07") {
+        return;
+    }
+    let w = scratch("r07-own");
+    for dir in [".vscode", ".git/hooks", ".claude/worktrees/w"] {
+        std::fs::create_dir_all(w.join(dir)).unwrap();
+    }
+    std::fs::write(w.join(".envrc"), "original").unwrap();
+    let mut p = shell();
+    p.fs.push(rule(Access::Write, w.join(".vscode")));
+    p.fs.push(rule(Access::Write, w.join(".git/hooks")));
+    p.fs.push(rule(Access::Write, w.join(".claude/worktrees/w")));
+    for file in [".envrc", "sub.envrc", ".npmrc"] {
+        p.fs.push(FsRule::new(
+            Access::Write,
+            FsTarget::Literal(abs(w.join(file))),
+        ));
+    }
+    let got = sh(
+        &cage(&p, Tier::T1),
+        &format!(
+            "cd {}; for f in .envrc .npmrc .vscode/tasks.json .git/hooks/pre-commit \
+             .claude/worktrees/w/main.rs sub.envrc; do echo x > $f && echo $f; done",
+            w.display()
+        ),
+    );
+    assert_eq!(got, ".claude/worktrees/w/main.rs sub.envrc");
+    assert!(
+        !w.join(".npmrc").exists(),
+        "nothing is left behind for a denied file"
+    );
+}
+
+/// A child cannot set another process's limits: a CPU limit of one second
+/// kills it. Its own it can lower.
+#[test]
+fn r25_another_process_cannot_be_limited_to_death() {
+    for tier in tiers() {
+        let c = cage(&shell(), tier);
+        let script = format!(
+            "prlimit --pid {} --nofile 2>/dev/null >&2 && echo other; prlimit --core=0 true && echo own",
+            std::process::id()
+        );
+        assert_eq!(sh(&c, &script), "own", "{tier}");
+    }
+}
+
+/// A datagram socket pair, which sends to any path, does not reach a
+/// socket of the host's; a stream pair still works.
+#[test]
+fn r34_a_socket_pair_reaches_no_daemon() {
+    let w = scratch("r34-pair");
+    let host = std::os::unix::net::UnixDatagram::bind(w.join("s")).unwrap();
+    host.set_nonblocking(true).unwrap();
+    for tier in tiers() {
+        for net in [Network::None, Network::Ip] {
+            let mut p = policy();
+            p.net = net.clone();
+            if tier == Tier::T2 && net != Network::None {
+                p.waive.extend(SOCKET_CLASSES);
+            }
+            let got = in_child(
+                &format!("pair-send:{}/s;stream-pair", w.display()),
+                &p,
+                tier,
+            );
+            let got: Vec<&str> = got.split(' ').collect();
+            assert!(
+                [EPERM, EACCES]
+                    .map(|e| e.to_string())
+                    .contains(&got[0].into()),
+                "{tier} {net:?}: {got:?}"
+            );
+            assert_eq!(got[1], "ok", "{tier} {net:?}");
+            assert!(
+                host.recv(&mut [0; 16]).is_err(),
+                "{tier} {net:?}: delivered"
+            );
+        }
+    }
 }
