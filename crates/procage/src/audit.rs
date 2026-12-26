@@ -212,13 +212,13 @@ pub(crate) fn class_paths(
     out.into_iter().map(|p| (p, hidden)).collect()
 }
 
-/// The directory every path `glob` matches lies in: its components before
-/// the first with a wildcard (or an escape).
+/// The directory a search for what `glob` matches starts in.
 fn glob_root(glob: &procage_policy::Glob) -> PathBuf {
-    let fixed = glob.as_str().split('/').skip(1);
-    let mut root = PathBuf::from("/");
-    root.extend(fixed.take_while(|c| !c.contains(['*', '?', '\\'])));
-    root
+    use std::os::unix::ffi::OsStrExt;
+    glob.root().map_or_else(
+        || PathBuf::from("/"),
+        |p| PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes())),
+    )
 }
 
 /// What the link check examines, built once per cage.
@@ -307,7 +307,7 @@ pub(crate) fn links(targets: &Targets, limit: usize) -> LinkResult {
     #[cfg(target_os = "macos")]
     {
         let mut bulk = crate::backend::BulkLister::new();
-        links_with(targets, limit, &mut |dir, dev| bulk.list(dir, dev))
+        links_with(targets, limit, &mut |dir, dev, _| bulk.list(dir, dev))
     }
     #[cfg(not(target_os = "macos"))]
     links_with(targets, limit, &mut list_each)
@@ -345,6 +345,7 @@ pub(crate) fn links_with(targets: &Targets, limit: usize, list: &mut List<'_>) -
             limit,
             caller,
             &mut r,
+            &|_| true,
             &mut |path, m| note(&mut seen, path, m, *hidden),
             &|dir| targets.exempt(dir, *hidden),
             list,
@@ -359,6 +360,7 @@ pub(crate) fn links_with(targets: &Targets, limit: usize, list: &mut List<'_>) -
             limit,
             caller,
             &mut r,
+            &|_| true,
             &mut |path, m| note(&mut seen, path, m, *hidden),
             &|dir| cache(dir) || targets.exempt(dir, *hidden),
             list,
@@ -371,6 +373,7 @@ pub(crate) fn links_with(targets: &Targets, limit: usize, list: &mut List<'_>) -
             limit,
             caller,
             &mut r,
+            &|path| pattern.matches_folded(path.as_os_str().as_encoded_bytes()),
             &mut |path, m| {
                 if skip(path) {
                     return;
@@ -459,6 +462,18 @@ pub(crate) enum Kind {
     Other,
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
+impl Meta {
+    /// Stands for an entry nobody asked about.
+    pub(crate) const UNREAD: Meta = Meta {
+        kind: Kind::Other,
+        links: 0,
+        dev: 0,
+        ino: 0,
+        uid: 0,
+    };
+}
+
 impl From<&std::fs::Metadata> for Meta {
     fn from(m: &std::fs::Metadata) -> Meta {
         let t = m.file_type();
@@ -487,17 +502,28 @@ pub(crate) type Listing = Vec<Option<(PathBuf, Meta)>>;
 
 /// Lists the directory at a path, expected on a device: `Ok(None)` when it
 /// turns out to be on another one (a mount point), `Err` when it cannot be
-/// read.
-pub(crate) type List<'a> = dyn FnMut(&Path, u64) -> std::io::Result<Option<Listing>> + 'a;
+/// read. An entry that is no directory and that the last argument does not
+/// want may come back as `Meta::UNREAD`.
+pub(crate) type List<'a> =
+    dyn FnMut(&Path, u64, &dyn Fn(&Path) -> bool) -> std::io::Result<Option<Listing>> + 'a;
 
 /// Lists `dir` one entry at a time: `read_dir`, then `lstat` per entry (on
 /// macOS the oracle of the bulk lister's tests).
 #[cfg(any(test, not(target_os = "macos")))]
-pub(crate) fn list_each(dir: &Path, _dev: u64) -> std::io::Result<Option<Listing>> {
+pub(crate) fn list_each(
+    dir: &Path,
+    _dev: u64,
+    wanted: &dyn Fn(&Path) -> bool,
+) -> std::io::Result<Option<Listing>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         out.push(entry.ok().and_then(|entry| {
             let path = entry.path();
+            // The listing gives the kind for nothing; an `lstat` for every
+            // file would be most of the walk.
+            if entry.file_type().is_ok_and(|t| !t.is_dir()) && !wanted(&path) {
+                return Some((path, Meta::UNREAD));
+            }
             let meta = std::fs::symlink_metadata(&path).ok()?;
             Some((path, Meta::from(&meta)))
         }));
@@ -507,7 +533,8 @@ pub(crate) fn list_each(dir: &Path, _dev: u64) -> std::io::Result<Option<Listing
 
 /// The link check's walk of `root` (not following links, not leaving its
 /// device, not descending into directories below `root` that `skip`
-/// names), calling `each` for every entry; marks `r` incomplete past
+/// names), calling `each` for every entry (without its metadata where
+/// `wanted` says no); marks `r` incomplete past
 /// `limit` or on an unreadable entry. A directory another user owns that
 /// the caller cannot search is skipped, as in [`walk`].
 #[allow(clippy::too_many_arguments)]
@@ -516,6 +543,7 @@ fn walk_links(
     limit: usize,
     caller: Option<u32>,
     r: &mut LinkResult,
+    wanted: &dyn Fn(&Path) -> bool,
     each: &mut dyn FnMut(&Path, &Meta),
     skip: &dyn Fn(&Path) -> bool,
     list: &mut List<'_>,
@@ -541,7 +569,7 @@ fn walk_links(
         if meta.kind != Kind::Dir || meta.dev != dev || (path != root && skip(&path)) {
             continue;
         }
-        let entries = match list(&path, dev) {
+        let entries = match list(&path, dev, wanted) {
             Ok(Some(entries)) => entries,
             // A mount point: not this device's, and not examined.
             Ok(None) => {
@@ -1427,7 +1455,7 @@ mod tests {
                 };
                 let each = links_with(&targets, limit, &mut list_each);
                 let mut bulk = crate::backend::BulkLister::new();
-                let batched = links_with(&targets, limit, &mut |dir, dev| bulk.list(dir, dev));
+                let batched = links_with(&targets, limit, &mut |dir, dev, _| bulk.list(dir, dev));
                 assert_eq!(each, batched, "tree {tree}, caller {caller}, limit {limit}");
                 compared += 1;
             }

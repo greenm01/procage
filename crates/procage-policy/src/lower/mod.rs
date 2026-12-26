@@ -5,6 +5,7 @@ mod linux;
 pub(crate) mod macos;
 
 pub use fit::{Lift, Relax, Relaxation, Relaxed, lift};
+pub(crate) use linux::plain;
 
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -163,6 +164,8 @@ impl Construct {
         Construct::HdSecrets,
         Construct::HdTrustHandoff,
         Construct::HdPersistence,
+        Construct::FsGlob,
+        Construct::FsProtect,
         Construct::FsHide,
         Construct::IpcUnixSockets,
         Construct::HdServiceHandoff,
@@ -544,6 +547,8 @@ impl LowerOptions {
     ///   `persistence`): on Linux tier T1, where a rule reaches their paths,
     ///   the paths that exist at spawn are masked; on tier T2 the secrets
     ///   class, reached only by read rules, is hidden like `fs-hide`;
+    /// - `fs-glob`, and `fs-protect` and `fs-hide` on a glob: what the glob
+    ///   matches is looked up at spawn;
     /// - `fs-hide` on tier T2: the trees around a hidden path are granted
     ///   piecewise, as listed at spawn;
     /// - `ipc-unix-sockets` on tier T1 below Landlock ABI 9: listening
@@ -696,6 +701,10 @@ pub const PROXY_SOCKS_PORT: u16 = 1080;
 /// The result of lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one plan at a time, moved a few times"
+)]
 pub enum Plan {
     /// For macOS.
     Seatbelt(SeatbeltPlan),
@@ -823,7 +832,7 @@ impl<'a> Ledger<'a> {
         }
         self.degradations.sort();
         self.degradations
-            .dedup_by(|a, b| a.construct == b.construct);
+            .dedup_by(|a, b| a.construct == b.construct && a.note == b.note);
         Ok(self.degradations)
     }
 }

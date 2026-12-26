@@ -10,6 +10,12 @@ All notable changes to procage are listed here. The format follows
 
 ### Added
 
+- **Globs on Linux.** Every rule on a glob was refused there. Now a glob is
+  looked up when a run starts, on both tiers: read, write and exec rules cover
+  the files it matches then, and protect and hide rules what they match (on
+  tier T2 only hide, in trees the run does not write). Accept it with
+  `accept_spawn_snapshot`, or `fs-glob`, `fs-protect` and `fs-hide` by name.
+  A directory and `/**` (`/work/**`) means the subtree and needs no acceptance.
 - **Agents' worktrees are workspaces.** A checkout in `.claude/worktrees`,
   `.codex/worktrees` or `.cursor/worktrees` can be made writable without
   waiving `trust-handoff`; the protected names inside it stay denied.
@@ -26,8 +32,9 @@ All notable changes to procage are listed here. The format follows
 - `SpawnError::Program` names the program that could not be started;
   `SpawnError::Workdir` also covers the command's own directory.
 - A policy diff reports changed `network`, `workdir` and `accept` settings.
-- `Glob::matches` and `Glob::matches_folded`; `FromStr` for `Glob` and
-  `AbsPath`; `ClassPaths::named`.
+- `Glob::matches`, `matches_folded`, `overlaps`, `root`, `subpath`, `under`
+  and `escape`, and a walk over a tree with `start` and `enter`; `FromStr` for
+  `Glob` and `AbsPath`; `ClassPaths::named`.
 
 ### Security
 
@@ -85,14 +92,19 @@ All notable changes to procage are listed here. The format follows
 
 ### Changed
 
-- **The walk limit is 1,000,000 entries** (was 200,000), and the walk is
-  faster.
+- **The walk limit is 1,000,000 entries** (was 200,000), and on Linux the walk
+  is three times faster (17 ms instead of 52 for 100,000 entries). The link
+  check of a glob there reads only the files that match.
 - Python and Node.js: collecting a run ends it with its command, as in Rust. A
   process left in the background no longer holds the output past `timeout`.
 - Node.js: a run nobody holds any more ends when it is collected, as
   documented.
 - `procage run` honours `nohup`, and a missing `-C` directory is 125, not 127.
 - The policy schema refuses what the reader refuses in globs and grants.
+- A rule on a glob counts as reaching a hard-deny class only where the two can
+  match one path (Linux); before, any glob did.
+- macOS: a glob whose directory leads through a link to a path that is not
+  UTF-8 is refused (`CageError::Path`); before, it silently matched nothing.
 - Linux: moving a directory that lies between a writable tree and a masked
   home or system path fails.
 - Linux: above 256 connects waiting for a supervised run's answer, further

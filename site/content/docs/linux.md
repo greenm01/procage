@@ -135,12 +135,28 @@ Each of these is an approximation accepted with `LowerOptions::accept_spawn_snap
 
 Looking for class paths under writable trees walks them; a tree with more entries than the walk limit (`CageOptions::with_walk_limit`, `--walk-limit`, `walk_limit` in Python, `walkLimit` in Node.js; 1,000,000 by default) fails the spawn with `SpawnError::Walk` rather than going unchecked.
 
+## Globs
+
+A rule on a glob is looked up at each spawn, from the directory before its first wildcard; globs that start in the same directory share one walk. The walk follows no symbolic link, enters `/proc` only for a glob that starts there, and counts against the walk limit. What it finds:
+
+| Rule | T1 | T2 |
+|---|---|---|
+| `Read`, `Write`, `Exec` | a Landlock rule for each file, and for each directory where the glob ends in `/**` | the same |
+| `Protect` | a read-only mount over each match | a gap |
+| `Hide` | an empty mount over each match | kept out like a hidden path, where no write rule reaches it |
+
+What matches later is not covered. On T1 the directories above a protected or hidden match cannot be renamed, so the next run finds it again. A link that a protect or hide glob matches is followed to its target; one that an allow glob matches opens nothing. When the directory a protect or hide glob starts in is behind a link that was not there when the cage was made, the spawn fails with `SpawnError::MountMoved`.
+
+In a tree of 100,000 entries a read glob with 2,000 matches adds about 25 ms to a spawn, and a hide glob with 100 matches about 75 ms, half of it for the [link check](@/docs/audits.md). A `Subpath` rule adds nothing.
+
 ## Everything else is read-only
 
 Landlock rules on opening, creating and removing files. It has no right for `chmod`, `chown`, `utimensat` or `setxattr`, so by itself it lets a command change the mode, times and attributes of any file you own. On T1 procage therefore makes every mount read-only except the trees the policy lets the run write; devices, pipes and sockets work as before. Two consequences:
 
 - each writable tree is a mount of its own, so a file cannot be *renamed* or hard-linked from one into another, or from the run's `TMPDIR` into the workspace (`EXDEV`, as on any system whose `/tmp` is a separate file system; `mv` copies instead);
 - when a program outside replaces a writable directory, or a single writable file, by a rename, the run can no longer write there.
+
+With a write rule on a glob, the directory the glob starts in stays writable as a mount. Landlock still decides which files in it can be written, but the mode and times of your other files there can change.
 
 T2 has no mount namespace: there such changes to files you own go through.
 
@@ -224,7 +240,7 @@ While the limit is set, `clone3` fails with `ENOSYS` even with the `namespaces` 
 - On T2 with `Lifetime::Tree`, a descendant that double-forks into a session of its own outlives the run; on T2 a caller that dies takes only the child with it.
 - `limits.data_bytes` limits each process (`RLIMIT_DATA`), not the run: a program that forks may use it once per process. [`limits.run_memory_bytes`](#memory-limit-for-the-run) limits the run, given a cgroup.
 - Loopback networking is TCP only: UDP sockets are refused. Programs that ignore the proxy variables reach the network only on T1. Loopback networking, and proxy-only networking on T2 (which needs a [proxy of the cage's own](@/docs/proxy.md)), need [`pidfd_getfd`](#loopback-and-proxy-only-networking): a gap where the parent may not take the child's descriptors.
-- Protect, and hide inside a writable tree, are gaps on T2; glob rules are gaps on both tiers.
+- Protect, and hide inside a writable tree, are gaps on T2. [Globs](#globs) cover what matches when the run starts, on both tiers.
 - Below Landlock ABI 2 no file moves or links between directories (`EXDEV`). From ABI 2 they do within a writable tree, and on T2 between them and the run's `TMPDIR`; Landlock refuses a move that would give a file a right it lacks, or take it out of a read-only tree.
 - The probe is cached per process, not per boot.
 - Case-folding directories (ext4 `casefold`) are untested: no lane has one. Landlock rules and the T1 mounts follow inodes, not spellings; how the data-class names found at spawn match in such a directory is not measured.
@@ -239,7 +255,7 @@ While the limit is set, `clone3` fails with `ENOSYS` even with the `namespaces` 
 | `with_home(path)` | One more home directory for the data-driven classes (`procage::linux::CageOptionsExt`) |
 | `with_runtime_dir(path)` | One more runtime directory for the socket classes (`procage::linux::CageOptionsExt`) |
 | `with_cgroup(path)` | The directory for the runs' cgroups, for a [memory limit for the run](#memory-limit-for-the-run) (`procage::linux::CageOptionsExt`) |
-| `with_walk_limit(usize)` | Entries one spawn may visit looking for class paths under writable trees |
+| `with_walk_limit(usize)` | Entries one spawn may visit looking for class paths under writable trees, and as many again looking up globs |
 | `with_violations()` | [Violation reports](@/docs/violations.md) |
 | `with_link_audit(LinkAudit)`, `with_link_exemption(path)`, `with_handoff_audit()` | [Audits](@/docs/audits.md) |
 | `with_policy_in_receipt()` | The policy in each [receipt](@/docs/receipts.md) |

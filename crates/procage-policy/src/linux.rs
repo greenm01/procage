@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::glob::Glob;
+pub use crate::glob::GlobAt;
 use crate::lower::{Degradation, Hygiene, Tier};
 use crate::name::{GrantName, Port, SyscallName};
 use crate::path::AbsPath;
@@ -750,6 +751,36 @@ pub fn may_overlap(pattern: &str, path: &[u8]) -> bool {
     go(&split(pattern.as_bytes()), &split(path))
 }
 
+/// Whether a glob rule on `glob` gives access to a path that matches
+/// `pattern` or lies below one: what the glob matches is a file, or a
+/// directory with everything in it, so nothing else is reached. `true`
+/// where the pattern is no glob.
+pub fn glob_reaches(glob: &Glob, pattern: &str) -> bool {
+    let tree = match pattern.strip_suffix("/**") {
+        Some(_) => Glob::new(pattern),
+        None => Glob::new(&alloc::format!("{pattern}/**")),
+    };
+    tree.map_or(true, |t| t.overlaps(glob))
+}
+
+/// A protect or hide rule on a glob. A directory it matches is protected or
+/// hidden with everything below.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub struct GlobDeny {
+    /// The glob.
+    pub glob: Glob,
+    /// Whether what it matches is hidden, not only read-only.
+    pub hide: bool,
+}
+
+impl GlobDeny {
+    /// A rule on `glob`.
+    pub fn new(glob: Glob, hide: bool) -> GlobDeny {
+        GlobDeny { glob, hide }
+    }
+}
+
 /// The namespaces of a T1 child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -785,8 +816,9 @@ pub enum RuleTarget {
     PathIfExists(AbsPath),
     /// The path bound to this grant at spawn.
     Grant(GrantName),
-    /// Every path the glob matches at spawn (an approximation: later files
-    /// are not covered).
+    /// Every file the glob matches at spawn, and with a glob that ends in
+    /// `/**` every directory with what is below it (an approximation: files
+    /// that match later are not covered).
     ExpandGlob(Glob),
     /// The program of this spawn, as `execvp` finds it, and the ELF
     /// interpreter the kernel loads for it ([`Exec::Never`](crate::Exec::Never)
@@ -897,6 +929,10 @@ pub struct LinuxPlan {
     /// Paths hidden by allowing their siblings as listed at spawn
     /// (approximation for hide on T2).
     pub hide_by_siblings: Vec<AbsPath>,
+    /// The protect and hide rules on globs: what each matches is found at
+    /// spawn, then covered by mounts (T1) or, hidden, kept out like
+    /// `hide_by_siblings` (T2).
+    pub deny_globs: Vec<GlobDeny>,
     /// Allowed approximations.
     pub degradations: Vec<Degradation>,
     /// Hard-deny classes the policy waived.

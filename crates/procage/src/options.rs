@@ -193,8 +193,8 @@ impl CageOptions {
     }
 
     /// These options with audit walks (and, on Linux, the search for
-    /// hard-deny paths under writable trees) of at most `limit` entries
-    /// (default 1,000,000).
+    /// hard-deny paths under writable trees, and that for what the policy's
+    /// globs match) of at most `limit` entries each (default 1,000,000).
     pub fn with_walk_limit(mut self, limit: usize) -> Self {
         self.walk_limit = limit;
         self

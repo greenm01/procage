@@ -380,7 +380,8 @@ pub mod macos {
 /// Docker's default without `CAP_SYS_PTRACE`), and
 /// loopback is TCP only; on T2, Unix-socket restrictions
 /// need Landlock ABI 9, and protect (and hide inside a writable tree) are
-/// gaps; glob rules are gaps on both tiers; the probe is cached per process.
+/// gaps; a glob covers what it matches when the run starts, on both tiers;
+/// the probe is cached per process.
 #[cfg(target_os = "linux")]
 pub mod linux {
     #[doc(hidden)]

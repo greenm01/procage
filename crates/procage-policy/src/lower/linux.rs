@@ -8,18 +8,19 @@ use super::{
     Construct, Hygiene, Ledger, LowerError, LowerOptions, Outcome, Target, Tier, fs_construct,
     subject_of,
 };
+use crate::glob::Glob;
 use crate::linux::{
     AF_INET, AF_INET6, AF_NETLINK, AF_UNIX, AF_VSOCK, AccessFs, AccessNet, Action, ClassPaths,
-    Condition, F_SETOWN, F_SETOWN_EX, FIOSETOWN, Landlock, LandlockRule, LinuxNetwork, LinuxPlan,
-    MSG_FASTOPEN, Mount, Namespaces, NetRule, RuleTarget, SIOCSPGRP, Scopes, SeccompRule,
-    SupervisedNet, Syscall, SyscallSet, TERMINAL_ACCESS, TIOCLINUX, TIOCSTI, handled_fs,
-    handled_net, may_overlap, rights, scopes,
+    Condition, F_SETOWN, F_SETOWN_EX, FIOSETOWN, GlobDeny, Landlock, LandlockRule, LinuxNetwork,
+    LinuxPlan, MSG_FASTOPEN, Mount, Namespaces, NetRule, RuleTarget, SIOCSPGRP, Scopes,
+    SeccompRule, SupervisedNet, Syscall, SyscallSet, TERMINAL_ACCESS, TIOCLINUX, TIOCSTI,
+    glob_reaches, handled_fs, handled_net, may_overlap, rights, scopes,
 };
 use crate::name::Port;
 use crate::path::AbsPath;
 use crate::policy::{
-    Access, Base, Exec, FsTarget, HardDenyClass, Lifetime, Network, Policy, Signals, TMPDIR_GRANT,
-    Tty,
+    Access, Base, Exec, FsRule, FsTarget, HardDenyClass, Lifetime, Network, Policy, Signals,
+    TMPDIR_GRANT, Tty,
 };
 use crate::sbpl::DenyReason;
 
@@ -205,6 +206,41 @@ fn matters(paths: &ClassPaths, access: Access, write_only: bool) -> bool {
     }
 }
 
+/// `target` without a glob where a path says the same: a literal path and
+/// `/**` is a subtree, a glob without wildcards one path.
+pub(crate) fn plain(target: &FsTarget) -> FsTarget {
+    let FsTarget::Glob(g) = target else {
+        return target.clone();
+    };
+    if let Some(p) = g.subpath() {
+        return FsTarget::Subpath(p);
+    }
+    if !g.has_wildcard() {
+        let text: alloc::string::String = g.literal_chars().collect();
+        if let Ok(p) = AbsPath::new(text) {
+            return FsTarget::Literal(p);
+        }
+    }
+    target.clone()
+}
+
+/// `target` as a glob of everything a write rule on it lets a run rename or
+/// remove; `None` for a path no glob holds. A glob of single files lets
+/// nothing be renamed.
+fn moved_by(target: &FsTarget) -> Option<Option<Glob>> {
+    match target {
+        FsTarget::Subpath(p) | FsTarget::Literal(p) => {
+            let text = core::str::from_utf8(p.as_bytes())
+                .ok()?
+                .trim_end_matches('/');
+            Glob::new(&alloc::format!("{}/**", Glob::escape(text)))
+                .ok()
+                .map(Some)
+        }
+        FsTarget::Glob(g) => Some(g.is_tree().then(|| g.clone())),
+    }
+}
+
 /// Whether a rule of `policy` can reach a path of the class: a file rule or
 /// raw Landlock rule with an access that matters for the class whose path
 /// overlaps one of its patterns, or, for names in any directory, a grant
@@ -217,9 +253,9 @@ fn covered(policy: &Policy, paths: &ClassPaths, write_only: bool) -> bool {
     let reaches = |path: &AbsPath| patterns.iter().any(|p| may_overlap(p, path.as_bytes()));
     let fs = policy.fs.iter().any(|rule| {
         matters(rule.access)
-            && match &rule.target {
-                FsTarget::Subpath(p) | FsTarget::Literal(p) => reaches(p),
-                FsTarget::Glob(_) => true,
+            && match plain(&rule.target) {
+                FsTarget::Subpath(p) | FsTarget::Literal(p) => reaches(&p),
+                FsTarget::Glob(g) => patterns.iter().any(|p| glob_reaches(&g, p)),
             }
     });
     let extra = policy.linux.as_ref().is_some_and(|layer| {
@@ -269,19 +305,33 @@ const TMPDIR_NOTE: &str = "the trust-handoff names are not kept out of the run's
 /// reaches `hidden`: its path is `hidden` or contains it. Landlock grants
 /// creating and removing entries beneath a directory, so a hidden path inside
 /// a writable tree cannot be kept out piecewise.
-fn written_around(policy: &Policy, hidden: &AbsPath) -> bool {
-    let fs = policy.fs.iter().any(|rule| {
-        rule.access == Access::Write
-            && match &rule.target {
-                FsTarget::Subpath(p) | FsTarget::Literal(p) => hidden.starts_with_path(p),
-                FsTarget::Glob(_) => true,
-            }
-    });
+fn written_around(policy: &Policy, hidden: &FsTarget) -> bool {
+    let as_glob = match hidden {
+        FsTarget::Glob(g) => Some(g.clone()),
+        FsTarget::Subpath(p) | FsTarget::Literal(p) => core::str::from_utf8(p.as_bytes())
+            .ok()
+            .and_then(|p| Glob::new(&Glob::escape(p)).ok()),
+    };
+    let reaches = |target: &FsTarget| match (target, hidden) {
+        (
+            FsTarget::Subpath(p) | FsTarget::Literal(p),
+            FsTarget::Subpath(h) | FsTarget::Literal(h),
+        ) => h.starts_with_path(p),
+        _ => match (moved_by(target), &as_glob) {
+            (Some(None), _) => false,
+            (Some(Some(tree)), Some(hidden)) => tree.overlaps(hidden),
+            _ => true,
+        },
+    };
+    let fs = policy
+        .fs
+        .iter()
+        .any(|rule| rule.access == Access::Write && reaches(&plain(&rule.target)));
     let extra = policy.linux.as_ref().is_some_and(|layer| {
         layer
             .landlock_extra
             .iter()
-            .any(|(p, access)| *access == Access::Write && hidden.starts_with_path(p))
+            .any(|(p, access)| *access == Access::Write && reaches(&FsTarget::Subpath(p.clone())))
     });
     fs || extra
 }
@@ -296,11 +346,16 @@ fn proc_reach(policy: &Policy) -> Vec<alloc::string::String> {
         if matches!(rule.access, Access::Protect | Access::Hide) {
             continue;
         }
-        match &rule.target {
+        match plain(&rule.target) {
             FsTarget::Subpath(p) | FsTarget::Literal(p) if reaches(p.as_bytes()) => {
                 out.push(p.to_string());
             }
-            FsTarget::Glob(g) if may_overlap(g.as_str(), b"/proc/1/cmdline") => {
+            // The search enters `/proc` only where the glob names it.
+            FsTarget::Glob(g)
+                if g.root()
+                    .is_some_and(|r| r.as_bytes() != b"/" && reaches(r.as_bytes()))
+                    && (1..=9).any(|n| glob_reaches(&g, &alloc::format!("/proc/{n}*"))) =>
+            {
                 out.push(g.as_str().into());
             }
             _ => {}
@@ -324,6 +379,21 @@ fn proc_reach(policy: &Policy) -> Vec<alloc::string::String> {
 const PIECEWISE: &str = "the trees around the hidden path are granted entry by entry as \
     listed at spawn: entries added later on the way are denied, the directories on the way \
     cannot be listed, and the hidden path's metadata stays visible";
+
+/// The note for an allow rule on a glob.
+const GLOB_ALLOW: &str = "the glob is looked up at spawn: a file that matches later gets no \
+    access, and a directory it matches gives access to what is in it only with a glob that \
+    ends in `/**`";
+
+/// The note for a protect or hide rule on a glob, on tier T1.
+const GLOB_DENY: &str = "the glob is looked up at spawn: what it matches then is covered by \
+    mounts, a directory with everything below it; what matches later is not covered";
+
+/// The note for a hide rule on a glob, on tier T2.
+const GLOB_PIECEWISE: &str = "the glob is looked up at spawn, and the trees around what it \
+    matches are granted entry by entry as listed then: entries added later on the way are \
+    denied, the directories on the way cannot be listed, and the metadata of what it matches \
+    stays visible";
 
 pub(super) fn lower(
     policy: &Policy,
@@ -353,6 +423,7 @@ pub(super) fn lower(
     let mut mounts = Vec::new();
     let mut seccomp = Vec::new();
     let mut hide_by_siblings: Vec<AbsPath> = Vec::new();
+    let mut deny_globs: Vec<GlobDeny> = Vec::new();
     let mut namespaces = t1.then_some(Namespaces {
         user: true,
         mount: true,
@@ -367,11 +438,22 @@ pub(super) fn lower(
     });
 
     for rule in &policy.fs {
-        let construct = fs_construct(rule);
         let subject = Some(subject_of(&rule.target));
+        let rule = &FsRule::new(rule.access, plain(&rule.target));
+        let construct = fs_construct(rule);
         match (rule.access, &rule.target) {
-            (Access::Protect | Access::Hide, FsTarget::Glob(_)) => {
-                ledger.outcome(Construct::FsGlob, Outcome::Unsupported, subject, "");
+            (Access::Protect | Access::Hide, FsTarget::Glob(g)) => {
+                let hide = rule.access == Access::Hide;
+                let (outcome, note) = if t1 {
+                    (Outcome::Approximated, GLOB_DENY)
+                } else if hide && !written_around(policy, &rule.target) {
+                    (Outcome::Approximated, GLOB_PIECEWISE)
+                } else {
+                    (Outcome::Unsupported, "")
+                };
+                if ledger.outcome(construct, outcome, subject, note) {
+                    deny_globs.push(GlobDeny::new(g.clone(), hide));
+                }
             }
             (Access::Protect, FsTarget::Subpath(p) | FsTarget::Literal(p)) => {
                 let outcome = if t1 {
@@ -389,7 +471,7 @@ pub(super) fn lower(
                 }
             }
             (Access::Hide, FsTarget::Subpath(p) | FsTarget::Literal(p)) => {
-                if written_around(policy, p) {
+                if written_around(policy, &rule.target) {
                     ledger.outcome(
                         construct,
                         Outcome::Unsupported,
@@ -426,9 +508,17 @@ pub(super) fn lower(
                     });
                 }
             }
-            // Expanding globs at spawn is not implemented.
-            (_, FsTarget::Glob(_)) => {
-                ledger.outcome(construct, Outcome::Unsupported, subject, "");
+            (access, FsTarget::Glob(g)) => {
+                if ledger.outcome(construct, Outcome::Approximated, subject, GLOB_ALLOW) {
+                    let mut access = rights(access, handled);
+                    if !g.is_tree() {
+                        access = access.intersect(AccessFs::FILE_RIGHTS);
+                    }
+                    landlock.rules.push(LandlockRule {
+                        target: RuleTarget::ExpandGlob(g.clone()),
+                        access,
+                    });
+                }
             }
         }
     }
@@ -993,6 +1083,8 @@ pub(super) fn lower(
     });
     hide_by_siblings.sort();
     hide_by_siblings.dedup();
+    deny_globs.sort();
+    deny_globs.dedup();
     unix_socket_paths.sort();
     unix_socket_paths.dedup();
 
@@ -1013,6 +1105,7 @@ pub(super) fn lower(
         mask_unix_sockets,
         unix_socket_paths,
         hide_by_siblings,
+        deny_globs,
         degradations,
         waivers: policy.waive.iter().copied().collect(),
         classes,

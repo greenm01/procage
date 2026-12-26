@@ -234,7 +234,7 @@ SpawnError::Program #2
   hint: make the file executable, or let the policy execute it (Cage::explain names the rule that decides)
 
 SpawnError::Walk
-  plain: /w has more than 10 entries to search for protected and hidden paths
+  plain: /w has more than 10 entries to search for the paths the policy names
   hint: raise the limit with CageOptions::with_walk_limit, or make the writable tree smaller
 
 SpawnError::MountMoved

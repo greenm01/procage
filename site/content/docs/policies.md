@@ -59,7 +59,15 @@ policy.fs.push(FsRule::new(Access::Read, FsTarget::Glob(Glob::new("/data/**/*.cs
 |---|---|
 | `Subpath(AbsPath)` | The path and everything under it |
 | `Literal(AbsPath)` | Exactly this path |
-| `Glob(Glob)` | Paths matching an absolute glob (exact on macOS only; a gap on Linux) |
+| `Glob(Glob)` | Paths matching an absolute glob |
+
+A glob has `*` (any characters in one component), `?` (one byte in a component) and `**` (any number of whole components); `\` before a character makes it literal, and `[…]` and `{a,b}` are refused. macOS matches a glob in the kernel, at every access. Linux has nothing that matches a pattern, so procage looks the glob up when a run starts, an approximation accepted with `accept_spawn_snapshot()`:
+
+- an allow rule covers the files the glob matches then. A new file gets no access, so `Write` on `/work/*.log` lets the run change existing logs and not create one;
+- a directory the glob matches gives access to what is in it only when the glob ends in `/**`;
+- `Protect` and `Hide` cover what the glob matches then, a directory with everything in it. On tier T2, `Hide` holds only in trees the run does not write, and `Protect` is a gap.
+
+A directory and `/**`, such as `/work/**`, is the same as `Subpath` and exact everywhere. Prefer it, or a `Subpath`, where it says what you mean: a `Subpath` costs nothing at spawn and covers new files.
 
 The order of rules never changes the result. procage resolves each `AbsPath` to the spelling the kernel matches, so a rule written through `/tmp` or a symbolic link still holds.
 
@@ -179,7 +187,7 @@ let t2 = Target::Linux { tier: Tier::T2, landlock_abi: 6 };
 assert!(lower(&policy, t2, &options).is_err());
 ```
 
-`LowerOptions::allow(construct)` accepts one approximation. `LowerOptions::accept_spawn_snapshot()` accepts every approximation that depends on the file system as procage reads it at spawn: masks of the data-driven hard-deny paths and of the service and engine sockets on tier T1, masked Unix sockets on T1 below ABI 9, piecewise hiding on T2, and `grant-tmpdir`.
+`LowerOptions::allow(construct)` accepts one approximation. `LowerOptions::accept_spawn_snapshot()` accepts every approximation that depends on the file system as procage reads it at spawn: masks of the data-driven hard-deny paths and of the service and engine sockets on tier T1, masked Unix sockets on T1 below ABI 9, piecewise hiding on T2, [globs](#file-rules), and `grant-tmpdir`.
 
 A policy can carry its own acceptances in `accept`, by construct name; the digest covers them. Presets accept `grant-tmpdir` and nothing else. Reading the whole file system except secrets on Linux needs it together with `Construct::ProcOtherProcesses` (`proc-other-processes`), because a rule on `/` reaches other processes' `/proc` entries (see [Linux](@/docs/linux.md#reading-everything-except-secrets)).
 

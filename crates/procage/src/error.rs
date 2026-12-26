@@ -579,7 +579,7 @@ pub enum SpawnError {
         error: io::Error,
     },
     /// A tree has more entries than a spawn may visit to find what the
-    /// policy protects or hides in it (Linux).
+    /// policy protects, hides or names by a glob in it (Linux).
     Walk {
         /// The tree.
         root: PathBuf,
@@ -588,8 +588,9 @@ pub enum SpawnError {
     },
     /// On tier T1, a path the cage mounts over no longer leads to the
     /// object it planned (a link or another file was put in its place
-    /// after the plan); nothing was mounted and the target did not run
-    /// (Linux).
+    /// after the plan), or, on either tier, the directory a protect or hide
+    /// glob starts in is behind a link now; nothing was mounted and the
+    /// target did not run (Linux).
     MountMoved {
         /// The planned path.
         path: PathBuf,
@@ -668,7 +669,7 @@ impl fmt::Display for SpawnError {
             }
             SpawnError::Walk { root, limit } => write!(
                 f,
-                "{} has more than {limit} entries to search for protected and hidden paths",
+                "{} has more than {limit} entries to search for the paths the policy names",
                 root.display()
             ),
             SpawnError::MountMoved { path, link } => {

@@ -4439,3 +4439,239 @@ fn r45_metadata_outside_the_writable_trees_stays() {
         );
     }
 }
+
+fn on_glob(access: Access, dir: &Path, rest: &str) -> FsRule {
+    let root = procage_policy::Glob::escape(dir.to_str().unwrap());
+    let glob = procage_policy::Glob::new(&format!("{root}/{rest}")).unwrap();
+    FsRule::new(access, FsTarget::Glob(glob))
+}
+
+/// A cage that accepts looking globs up at spawn.
+fn glob_cage(p: &Policy, tier: Tier) -> Cage {
+    let lower = masked()
+        .allow(Construct::FsGlob)
+        .allow(Construct::FsProtect)
+        .allow(Construct::FsHide);
+    Cage::with_options(p, &options(tier).with_lower(lower))
+        .unwrap_or_else(|e| panic!("{tier} cage: {e}"))
+}
+
+/// Runs `script` in `dir` and returns what it printed. What a line of it is
+/// refused shows as its own words.
+fn script(cage: &Cage, dir: &Path, script: &str) -> String {
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", script])
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = finish(cage.spawn(&mut sh).unwrap(), Duration::from_secs(20));
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// An allow rule on a glob gives access to the files it matches at spawn,
+/// and to nothing beside, below or behind them.
+#[test]
+fn an_allow_glob_opens_what_it_matches_and_no_more() {
+    let d = scratch("glob-allow");
+    for dir in ["a/dir.txt", "a/gen/deep", "out"] {
+        std::fs::create_dir_all(d.join(dir)).unwrap();
+    }
+    for f in [
+        "a/x.txt",
+        "a/x.c",
+        "a/dir.txt/in.c",
+        "a/gen/deep/y.c",
+        "secret",
+    ] {
+        std::fs::write(d.join(f), format!("<{f}>")).unwrap();
+    }
+    std::os::unix::fs::symlink(d.join("secret"), d.join("a/way.txt")).unwrap();
+    for tier in tiers() {
+        std::fs::write(d.join("out/run.log"), "").unwrap();
+        let mut p = policy();
+        p.process.fork = true;
+        p.fs.push(on_glob(Access::Read, &d, "**/*.txt"));
+        p.fs.push(on_glob(Access::Read, &d, "*/gen/**"));
+        p.fs.push(on_glob(Access::Write, &d, "out/*.log"));
+        // Without the acceptance the rules are gaps, never less access in
+        // silence.
+        let bare = options(tier).with_lower(LowerOptions::default());
+        assert!(
+            refused(&for_tier(p.clone(), tier), &bare)
+                .contains(&(Construct::FsGlob, GapKind::Approximation)),
+            "{tier}"
+        );
+        let cage = glob_cage(&for_tier(p, tier), tier);
+        let _ = std::fs::remove_file(d.join("a/late.txt"));
+        let mut sh = Command::new("/bin/sh");
+        sh.args([
+            "-c",
+            "read go; \
+             for f in a/x.txt a/x.c a/dir.txt/in.c a/gen/deep/y.c a/way.txt a/late.txt secret; do \
+               cat $f 2>/dev/null || echo no; echo; done; \
+             ls a/gen >/dev/null 2>&1 && echo listed; ls a >/dev/null 2>&1 && echo LISTED; \
+             echo line >> out/run.log && echo wrote; \
+             (echo line > out/new.log) 2>/dev/null && echo CREATED; \
+             mv out/run.log out/moved.log 2>/dev/null && echo MOVED; true",
+        ])
+        .current_dir(&d)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cage.spawn(&mut sh).unwrap();
+        std::fs::write(d.join("a/late.txt"), "late").unwrap();
+        use std::io::Write;
+        child.take_stdin().unwrap().write_all(b"go\n").unwrap();
+        let out = finish(child, Duration::from_secs(20));
+        let said = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = said.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(
+            lines,
+            [
+                "<a/x.txt>",
+                "no",
+                "no",
+                "<a/gen/deep/y.c>",
+                "no",
+                "no",
+                "no",
+                "listed",
+                "wrote"
+            ],
+            "{tier}: {out:?}"
+        );
+    }
+}
+
+/// A protect or hide rule on a glob covers what it matches, in a tree the
+/// run writes, and keeps it in its place.
+#[test]
+fn r04_protect_and_hide_globs_hold_in_a_writable_tree() {
+    if !t1("r04") {
+        return;
+    }
+    let d = scratch("glob-deny");
+    let ws = d.join("ws");
+    for dir in ["sub/deep", "certs.pem", "shut"] {
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+    }
+    let kept = [
+        ("sub/deep/key.pem", "k1"),
+        ("certs.pem/inner", "k2"),
+        ("sub/ci.yml", "ci"),
+        ("shut/key.pem", "k3"),
+    ];
+    for (f, text) in kept {
+        std::fs::write(ws.join(f), text).unwrap();
+    }
+    std::fs::write(d.join("elsewhere"), "k4").unwrap();
+    std::os::unix::fs::symlink(d.join("elsewhere"), ws.join("link.pem")).unwrap();
+    let mode = |m| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(ws.join("shut"), mode).unwrap();
+    };
+    mode(0o000);
+    let mut p = policy();
+    p.process.fork = true;
+    p.fs.push(rule(Access::Read, &d));
+    p.fs.push(rule(Access::Write, &ws));
+    p.fs.push(on_glob(Access::Hide, &ws, "**/*.pem"));
+    p.fs.push(on_glob(Access::Protect, &ws, "**/ci.yml"));
+    let cage = glob_cage(&p, Tier::T1);
+    let said = script(
+        &cage,
+        &ws,
+        "chmod 700 shut 2>/dev/null; \
+         cat sub/deep/key.pem certs.pem/inner link.pem ../elsewhere shut/key.pem 2>/dev/null; \
+         cat sub/ci.yml; echo; \
+         (echo evil > sub/ci.yml) 2>/dev/null && echo WROTE; \
+         mv sub/ci.yml sub/x 2>/dev/null && echo MOVED; \
+         mv sub away 2>/dev/null && echo MOVED-ABOVE; \
+         mv sub/deep away 2>/dev/null && echo MOVED-DEEP; \
+         rm -rf sub certs.pem 2>/dev/null; \
+         echo fine > other && cat other; \
+         echo mine > new.pem && cat new.pem",
+    );
+    mode(0o700);
+    assert_eq!(said, "ci\nfine\nmine\n");
+    for (f, text) in kept {
+        assert_eq!(std::fs::read_to_string(ws.join(f)).unwrap(), text, "{f}");
+    }
+    // The file the first run made is hidden from the next one.
+    assert_eq!(
+        script(&cage, &ws, "cat new.pem 2>/dev/null; echo end"),
+        "end\n"
+    );
+}
+
+/// Tier T2 keeps what a hide glob matches out of a tree the run reads.
+#[test]
+fn a_hide_glob_holds_in_a_tree_the_run_reads() {
+    let d = scratch("glob-hide");
+    std::fs::create_dir_all(d.join("sub/shut")).unwrap();
+    for f in ["a.txt", "a.pem", "sub/b.pem", "sub/b.txt", "sub/shut/c.txt"] {
+        std::fs::write(d.join(f), format!("<{f}>")).unwrap();
+    }
+    std::os::unix::fs::symlink(d.join("sub/b.txt"), d.join("link.pem")).unwrap();
+    let mode = |m| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(m);
+        std::fs::set_permissions(d.join("sub/shut"), mode).unwrap();
+    };
+    for tier in tiers() {
+        mode(0o000);
+        let mut p = policy();
+        p.process.fork = true;
+        p.fs.push(rule(Access::Read, &d));
+        p.fs.push(on_glob(Access::Hide, &d, "**/*.pem"));
+        let said = script(
+            &glob_cage(&for_tier(p, tier), tier),
+            &d,
+            "chmod 700 sub/shut 2>/dev/null; \
+             cat a.txt a.pem sub/b.pem link.pem sub/b.txt sub/shut/c.txt 2>/dev/null; true",
+        );
+        mode(0o700);
+        // `sub/b.txt` is what a hidden link leads to.
+        assert_eq!(said, "<a.txt>", "{tier}");
+    }
+}
+
+/// A link put on the way to a glob after the cage was made opens nothing,
+/// and does not turn a protect or hide rule away from its files.
+#[test]
+fn r02_a_link_on_a_globs_way_opens_and_uncovers_nothing() {
+    let d = scratch("glob-link");
+    let real = d.join("real");
+    std::fs::create_dir_all(d.join("private")).unwrap();
+    std::fs::write(d.join("private/x.txt"), "private").unwrap();
+    for tier in tiers() {
+        for access in [Access::Read, Access::Hide] {
+            let _ = std::fs::remove_file(d.join("ws"));
+            let _ = std::fs::rename(&real, d.join("ws"));
+            std::fs::create_dir_all(d.join("ws")).unwrap();
+            std::fs::write(d.join("ws/x.txt"), "x").unwrap();
+            let mut p = policy();
+            p.process.fork = true;
+            p.fs.push(on_glob(access, &d.join("ws"), "**/*.txt"));
+            let cage = glob_cage(&for_tier(p, tier), tier);
+            std::fs::rename(d.join("ws"), &real).unwrap();
+            std::os::unix::fs::symlink(d.join("private"), d.join("ws")).unwrap();
+            let mut cat = Command::new("/bin/sh");
+            cat.args(["-c", "cat \"$0\"/x.txt 2>/dev/null; true"])
+                .arg(d.join("ws"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            match cage.spawn(&mut cat) {
+                Ok(child) => {
+                    assert_eq!(access, Access::Read, "{tier}");
+                    let out = finish(child, Duration::from_secs(20));
+                    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{tier}");
+                }
+                Err(e) => {
+                    assert_eq!(access, Access::Hide, "{tier}: {e}");
+                    assert!(matches!(e, SpawnError::MountMoved { .. }), "{tier}: {e}");
+                }
+            }
+        }
+    }
+}

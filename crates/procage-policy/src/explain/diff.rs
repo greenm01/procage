@@ -215,6 +215,18 @@ fn linux_keys(policy: &Policy, plan: &LinuxPlan) -> Vec<(Key, Decider)> {
             Decider::Layer,
         ));
     }
+    for deny in &plan.deny_globs {
+        let name = if deny.hide { "mask" } else { "read-only" };
+        out.push((
+            (
+                1,
+                Effect::Deny,
+                alloc::vec![name.into()],
+                PathSet::Glob(deny.glob.clone()),
+            ),
+            model.deny_rule(deny),
+        ));
+    }
     for hidden in &plan.hide_by_siblings {
         out.push((
             (

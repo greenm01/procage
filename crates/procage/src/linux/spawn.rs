@@ -1,19 +1,20 @@
 //! Preparing a spawn in the parent: the Landlock ruleset with its rule
 //! descriptors, the T1 mounts and id maps, and decoding a failed step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use procage_policy::LinuxPlan;
 use procage_policy::linux::{AccessFs, Mount, RuleTarget};
+use procage_policy::{Glob, LinuxPlan};
 
 use super::classes::{Cover, Found};
+use super::globs::Matches;
 use super::sys::{self, ChildMount};
-use crate::{SpawnError, Step, Unsupported};
+use crate::{CageError, SpawnError, Step, Unsupported};
 
 fn c_path(path: &Path) -> Result<CString, SpawnError> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| SpawnError::Path {
@@ -44,25 +45,32 @@ fn rule_path(
         RuleTarget::Grant(name) => Ok(grants.get(name.as_str()).map(|p| (p.clone(), false))),
         // Resolved per spawn by `ruleset` (the program allowance).
         RuleTarget::Program => Ok(None),
-        // The lowering reports glob rules as gaps on Linux.
-        RuleTarget::ExpandGlob(_) => Err(SpawnError::Unsupported(Unsupported::Setting {
-            setting: "glob rules on Linux",
-        })),
+        // Looked up per spawn (`globs`).
+        RuleTarget::ExpandGlob(_) => Ok(None),
         _ => Err(SpawnError::Unsupported(Unsupported::Setting {
             setting: "a rule target this backend does not know",
         })),
     }
 }
 
+/// Whether `access` lets the child write.
+fn writes(access: AccessFs) -> bool {
+    access.intersect(AccessFs::WRITE_FILE.union(AccessFs::MAKE_REG)) != AccessFs::NONE
+}
+
 /// The paths the plan's rules (and the bound grants) let the child write.
 pub(super) fn writable(
     plan: &LinuxPlan,
     grants: &BTreeMap<String, PathBuf>,
+    matches: &Matches,
 ) -> Result<Vec<PathBuf>, SpawnError> {
-    let writes = AccessFs::WRITE_FILE.union(AccessFs::MAKE_REG);
     let mut out = Vec::new();
     for rule in &plan.landlock.rules {
-        if rule.access.intersect(writes) == AccessFs::NONE {
+        if !writes(rule.access) {
+            continue;
+        }
+        if let RuleTarget::ExpandGlob(glob) = &rule.target {
+            out.extend(matches.allowed(glob).cloned());
             continue;
         }
         let Some((path, _)) = rule_path(&rule.target, grants)? else {
@@ -77,15 +85,25 @@ pub(super) fn writable(
 
 /// Every path a rule gives access to, and whether that access writes.
 pub(super) fn rule_paths(plan: &LinuxPlan) -> Vec<(PathBuf, bool)> {
-    let writes = AccessFs::WRITE_FILE.union(AccessFs::MAKE_REG);
     plan.landlock
         .rules
         .iter()
         .filter_map(|rule| match &rule.target {
             RuleTarget::Path(p) | RuleTarget::WriteFile(p) | RuleTarget::PathIfExists(p) => Some((
                 PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes())),
-                rule.access.intersect(writes) != AccessFs::NONE,
+                writes(rule.access),
             )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every glob a rule gives access to, and whether that access writes.
+pub(super) fn rule_globs(plan: &LinuxPlan) -> Vec<(Glob, bool)> {
+    let rules = plan.landlock.rules.iter();
+    rules
+        .filter_map(|rule| match &rule.target {
+            RuleTarget::ExpandGlob(g) => Some((g.clone(), writes(rule.access))),
             _ => None,
         })
         .collect()
@@ -95,7 +113,8 @@ pub(super) fn rule_paths(plan: &LinuxPlan) -> Vec<(PathBuf, bool)> {
 /// with `grants` bound and, with `Tty::NewPty`, the run's `terminal` device.
 ///
 /// `hidden` (tier T2) are paths kept out piecewise: a rule at or under one
-/// is dropped, and a rule above one is replaced by rules for every entry on
+/// is dropped, and a rule above one (a path's, a grant's or a glob's) is
+/// replaced by rules for every entry on
 /// the way except the hidden path, as listed now (symbolic links are
 /// skipped: they could lead into the hidden path). At most `limit` entries
 /// are visited.
@@ -108,6 +127,7 @@ pub(super) fn ruleset(
     grants: &BTreeMap<String, PathBuf>,
     terminal: Option<&Path>,
     hidden: &[PathBuf],
+    matches: &Matches,
     limit: usize,
     program: Option<&crate::unix::Allowance>,
 ) -> Result<OwnedFd, SpawnError> {
@@ -127,6 +147,37 @@ pub(super) fn ruleset(
                 if !hidden.iter().any(|h| file.starts_with(h)) {
                     let opened = sys::open_path(&c_path(file)?);
                     allow(&ruleset, file, opened, rule.access, false)?;
+                }
+            }
+            continue;
+        }
+        if let RuleTarget::ExpandGlob(glob) = &rule.target {
+            let kept_out: HashSet<&Path> = hidden.iter().map(PathBuf::as_path).collect();
+            for path in matches.allowed(glob) {
+                if path.ancestors().any(|a| kept_out.contains(a)) {
+                    continue;
+                }
+                let mut pieces = vec![path.clone()];
+                // Only a glob of directories has anything below a match.
+                let around: Vec<&PathBuf> = hidden
+                    .iter()
+                    .filter(|h| glob.is_tree() && h.starts_with(path))
+                    .collect();
+                if !around.is_empty() {
+                    if rule.access.without(reading) != AccessFs::NONE {
+                        return Err(path_error(path, libc::EPERM));
+                    }
+                    pieces.clear();
+                    piecewise(path, &around, &mut pieces, &mut budget, limit)?;
+                }
+                for piece in pieces {
+                    let opened = sys::open_direct(&c_path(&piece)?);
+                    // A file when it was found, a directory now: it would
+                    // give access to everything in it.
+                    if matches!(opened, Ok((_, true))) && !glob.is_tree() {
+                        continue;
+                    }
+                    allow(&ruleset, &piece, opened, rule.access, true)?;
                 }
             }
             continue;
@@ -194,7 +245,7 @@ fn create_missing(path: &Path) -> Result<(), SpawnError> {
 /// Whether `path` is one of the kernel's own, whose links (`/proc/self`,
 /// `/dev/fd`) name something else for every process: they are followed at
 /// spawn. No child can plant a link there.
-fn magic(path: &Path) -> bool {
+pub(super) fn magic(path: &Path) -> bool {
     path.starts_with("/proc") || (path.starts_with("/dev") && !path.starts_with("/dev/shm"))
 }
 
@@ -331,7 +382,7 @@ struct Planned {
 }
 
 /// The first symbolic link on the way to `path`, if any.
-fn link_on(path: &Path) -> Option<PathBuf> {
+pub(super) fn link_on(path: &Path) -> Option<PathBuf> {
     let mut at = PathBuf::from("/");
     for component in path.components().skip(1) {
         at.push(component);
@@ -423,8 +474,35 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
 
 /// Rewrites the plan's rule and declared mount paths to their canonical form
 /// and records the object each mount names. A path that does not exist yet keeps its
-/// spelling and has no identity: its spawns fail as before.
-pub(super) fn declare(plan: &mut LinuxPlan) -> Declared {
+/// spelling and has no identity: its spawns fail as before. A glob's
+/// directory before its first wildcard is resolved the same way; one no glob
+/// can name (not UTF-8) refuses the cage.
+pub(super) fn declare(plan: &mut LinuxPlan) -> Result<Declared, CageError> {
+    let globs = plan
+        .landlock
+        .rules
+        .iter_mut()
+        .filter_map(|r| match &mut r.target {
+            RuleTarget::ExpandGlob(g) => Some(g),
+            _ => None,
+        });
+    for glob in globs.chain(plan.deny_globs.iter_mut().map(|d| &mut d.glob)) {
+        let root = super::globs::root(glob);
+        if magic(&root) {
+            continue;
+        }
+        let real = resolved(&root);
+        *glob = procage_policy::AbsPath::new(real.as_os_str().as_bytes())
+            .ok()
+            .and_then(|real| glob.under(&real))
+            .ok_or_else(|| CageError::Path {
+                path: PathBuf::from(glob.as_str()),
+                error: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "its directory resolves to a path that is not UTF-8",
+                ),
+            })?;
+    }
     for rule in &mut plan.landlock.rules {
         let (RuleTarget::Path(p) | RuleTarget::PathIfExists(p) | RuleTarget::WriteFile(p)) =
             &mut rule.target
@@ -458,7 +536,7 @@ pub(super) fn declare(plan: &mut LinuxPlan) -> Declared {
             declared.insert(real, id);
         }
     }
-    declared
+    Ok(declared)
 }
 
 /// A declared mount path at spawn, with the object the cage was made with.
@@ -582,14 +660,14 @@ pub(super) fn mounts(
     // a deeper cover under one is redundant: drop it, or the child would
     // find its path gone and could not tell the shadow from an attacker's
     // rename.
-    let mut hidden: Vec<PathBuf> = Vec::new();
+    let mut hidden: HashSet<PathBuf> = HashSet::new();
     let mut kept = Vec::new();
     for (_, path, _, mount) in out {
-        if hidden.iter().any(|h| path.starts_with(h) && path != *h) {
+        if path.ancestors().skip(1).any(|a| hidden.contains(a)) {
             continue;
         }
         if matches!(&mount, ChildMount::Tmpfs { mode, .. } if mode.to_bytes() == b"000") {
-            hidden.push(path.clone());
+            hidden.insert(path);
         }
         kept.push(mount);
     }

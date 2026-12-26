@@ -140,109 +140,34 @@ pub(crate) fn exact_allow(path: &AbsPath) -> Result<(), CageError> {
     Ok(())
 }
 
-/// The fixed leading directory of a glob, before its first wildcard
-/// component.
-fn glob_prefix(glob: &Glob) -> Option<AbsPath> {
-    let fixed: Vec<String> = glob.as_str()[1..]
-        .split('/')
-        .take_while(|c| !has_wildcard(c))
-        .map(unescape)
-        .collect();
-    AbsPath::new(format!("/{}", fixed.join("/"))).ok()
-}
-
 fn exact_allow_target(target: &FsTarget) -> Result<(), CageError> {
     match target {
         FsTarget::Literal(p) | FsTarget::Subpath(p) => exact_allow(p),
-        FsTarget::Glob(g) => glob_prefix(g).map_or(Ok(()), |p| exact_allow(&p)),
+        FsTarget::Glob(g) => g.root().map_or(Ok(()), |p| exact_allow(&p)),
         _ => Err(CageError::Unsupported(crate::Unsupported::Setting {
             setting: "a file target this backend does not know",
         })),
     }
 }
 
-fn escape_glob(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// Whether a glob component contains an unescaped wildcard.
-fn has_wildcard(component: &str) -> bool {
-    let mut chars = component.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                chars.next();
-            }
-            '*' | '?' => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn unescape(component: &str) -> String {
-    let mut out = String::new();
-    let mut chars = component.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Resolves the fixed leading part of a glob, before its first wildcard
-/// component, and escapes any glob character in the resolved spelling.
+/// `glob` with the directory before its first wildcard resolved.
 pub(crate) fn resolve_glob(glob: &Glob) -> Result<Glob, CageError> {
-    let source = glob.as_str();
-    let components: Vec<&str> = source[1..].split('/').collect();
-    let split = components
-        .iter()
-        .position(|c| has_wildcard(c))
-        .unwrap_or(components.len().saturating_sub(1));
-    if split == 0 {
-        return Ok(glob.clone());
-    }
-    let prefix: String = components[..split]
-        .iter()
-        .map(|c| format!("/{}", unescape(c)))
-        .collect();
-    let prefix_path = AbsPath::new(prefix.as_bytes()).map_err(|e| CageError::Path {
-        path: PathBuf::from(&prefix),
-        error: io::Error::new(io::ErrorKind::InvalidInput, e),
-    })?;
-    let resolved = resolve(&prefix_path).map_err(|error| CageError::Path {
-        path: PathBuf::from(prefix),
+    let failed = |error| CageError::Path {
+        path: PathBuf::from(glob.as_str()),
         error,
-    })?;
-    let Some(text) = resolved.to_str() else {
-        // A non-UTF-8 resolved prefix cannot be part of a glob; keep the
-        // glob as written so lowering reports it, rather than guessing.
+    };
+    let Some(root) = glob.root() else {
+        return Err(failed(io::ErrorKind::InvalidInput.into()));
+    };
+    let resolved = resolve(&root).map_err(failed)?;
+    if resolved == root {
         return Ok(glob.clone());
-    };
-    let mut out = if text == "/" {
-        String::new()
-    } else {
-        escape_glob(text)
-    };
-    for c in &components[split..] {
-        out.push('/');
-        out.push_str(c);
     }
-    Glob::new(&out).map_err(|e| CageError::Path {
-        path: PathBuf::from(&out),
-        error: io::Error::new(io::ErrorKind::InvalidData, e),
+    glob.under(&resolved).ok_or_else(|| {
+        failed(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "its directory resolves to a path that is not UTF-8",
+        ))
     })
 }
 
@@ -361,12 +286,9 @@ impl Resolver {
         let resolved = resolve_glob(g)?;
         if resolved != *g {
             self.record(g.as_str().into(), resolved.as_str().into());
-            let prefix: String = g.as_str()[1..]
-                .split('/')
-                .take_while(|c| !has_wildcard(c))
-                .map(|c| format!("/{}", unescape(c)))
-                .collect();
-            self.links_of(Path::new(&prefix));
+            if let Some(root) = g.root() {
+                self.links_of(as_path(&root));
+            }
         }
         Ok(resolved)
     }
@@ -428,7 +350,7 @@ pub(crate) fn resolve_policy(policy: &Policy) -> Result<(Policy, Vec<PathRewrite
                             exact_allow(p)?;
                         }
                         Filter::Glob(g) => {
-                            if let Some(p) = glob_prefix(g) {
+                            if let Some(p) = g.root() {
                                 exact_allow(&p)?;
                             }
                         }

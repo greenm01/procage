@@ -751,3 +751,51 @@ fn a_diff_names_the_network_workdir_and_accept_settings() {
         );
     }
 }
+
+#[test]
+fn globs_on_linux_name_their_rule() {
+    let on = |access, text: &str| {
+        let glob = procage_policy::Glob::new(text).unwrap();
+        FsRule::new(access, FsTarget::Glob(glob))
+    };
+    for target in [T1, T2] {
+        let mut p = Policy::default();
+        p.fs.push(on(Access::Read, "/src/**/*.rs"));
+        p.fs.push(on(Access::Read, "/src/*/gen/**"));
+        p.fs.push(on(Access::Read, "/plain/**"));
+        p.fs.push(on(Access::Hide, "/src/**/secret*"));
+        let ex = explainer(&p, target);
+        let ctx = context(target);
+        for (path, decision, rule) in [
+            ("/src/a/b.rs", Decision::Allowed, Some(0)),
+            ("/src/a/b.c", Decision::Denied, None),
+            ("/src/a/gen/x/y.c", Decision::Allowed, Some(1)),
+            ("/plain/x", Decision::Allowed, Some(2)),
+            ("/src/a/gen/secret.txt", Decision::Denied, Some(3)),
+            // A hidden directory hides what is in it.
+            ("/src/secrets/x.rs", Decision::Denied, Some(3)),
+        ] {
+            let a = ask(&ex, Op::Read, path, &ctx);
+            assert_eq!(a.decision, decision, "{path} on {target}");
+            match rule {
+                Some(i) => assert_eq!(a.by, Decider::Rule(p.fs[i].clone()), "{path} on {target}"),
+                None => assert_eq!(a.by, Decider::Default, "{path} on {target}"),
+            }
+            // Only what depends on the search says so.
+            assert_eq!(
+                a.caveat.is_some(),
+                matches!(rule, Some(0 | 1 | 3)),
+                "{path} on {target}: {:?}",
+                a.caveat
+            );
+        }
+    }
+    // A class's name under a glob the run may write.
+    let mut p = Policy::default();
+    p.fs.push(on(Access::Write, "/work/*/src/**"));
+    let ex = explainer(&p, T1);
+    let a = ask(&ex, Op::Write, "/work/a/src/.vscode/x", &context(T1));
+    assert_eq!(a.by, Decider::HardDeny(HardDenyClass::TrustHandoff));
+    let a = ask(&ex, Op::Write, "/work/a/src/main.rs", &context(T1));
+    assert_eq!(a.by, Decider::Rule(p.fs[0].clone()));
+}

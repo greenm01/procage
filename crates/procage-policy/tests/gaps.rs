@@ -28,11 +28,9 @@ fn every_gap_is_listed_and_no_plan_is_returned() {
     assert_eq!(
         found,
         [
-            (Construct::FsGlob, GapKind::Unsupported),
+            // The glob is looked up at spawn; it reaches no secret.
+            (Construct::FsGlob, GapKind::Approximation),
             (Construct::FsProtect, GapKind::Unsupported),
-            // A glob read rule is taken to reach anything; no write rule
-            // reaches the secrets, so T2 hides them piecewise (approximated).
-            (Construct::HdSecrets, GapKind::Approximation),
             // A write rule reaches `.git/hooks` and the other names, which
             // T2 cannot deny inside it.
             (Construct::HdTrustHandoff, GapKind::Unsupported),
@@ -199,24 +197,160 @@ fn a_control_character_is_unrepresentable_on_macos() {
     assert!(lower(&p, t1, &options).is_ok());
 }
 
+const T1: Target = Target::Linux {
+    tier: Tier::T1,
+    landlock_abi: 8,
+};
+
+fn on_glob(access: Access, text: &str) -> FsRule {
+    FsRule::new(access, FsTarget::Glob(glob(text)))
+}
+
 #[test]
-fn protect_and_hide_by_glob_are_unsupported_on_linux() {
+fn globs_on_linux_are_looked_up_at_spawn() {
+    use procage_policy::linux::{AccessFs, RuleTarget};
+    for target in [T1, T2] {
+        let mut p = Policy::default();
+        p.fs.push(on_glob(Access::Read, "/src/**/*.rs"));
+        p.fs.push(on_glob(Access::Read, "/src/*/gen/**"));
+        let Err(LowerError::Gaps(gaps)) = lower(&p, target, &LowerOptions::default()) else {
+            panic!("expected gaps");
+        };
+        assert!(
+            gaps.iter()
+                .all(|g| g.construct == Construct::FsGlob && g.kind == GapKind::Approximation)
+        );
+        let plan = linux_plan(&p, target).unwrap();
+        let access = |text: &str| {
+            let wanted = RuleTarget::ExpandGlob(glob(text));
+            let rule = plan.landlock.rules.iter().find(|r| r.target == wanted);
+            rule.unwrap().access
+        };
+        // A directory's rights hold for everything below it: only a glob
+        // that means everything below has them.
+        assert!(!access("/src/**/*.rs").contains(AccessFs::READ_DIR));
+        assert!(access("/src/*/gen/**").contains(AccessFs::READ_DIR));
+        assert!(lower(&p, Target::MacOs, &LowerOptions::default()).is_ok());
+    }
+}
+
+#[test]
+fn a_glob_that_is_a_path_is_exact_on_linux() {
+    for (text, plain, construct) in [
+        ("/data/**", subpath(Access::Read, "/data"), None),
+        (
+            "/data/a\\*b",
+            FsRule::new(Access::Read, FsTarget::Literal(path("/data/a*b"))),
+            Some(Construct::FsLiteral),
+        ),
+    ] {
+        for target in [T1, T2] {
+            let options = construct
+                .into_iter()
+                .fold(LowerOptions::default(), LowerOptions::allow);
+            let mut p = Policy::default();
+            p.fs.push(on_glob(Access::Read, text));
+            let mut q = Policy::default();
+            q.fs.push(plain.clone());
+            assert_eq!(lower(&p, target, &options), lower(&q, target, &options));
+            assert!(lower(&p, target, &options).is_ok(), "{text}");
+        }
+    }
     let mut p = Policy::default();
     p.fs.push(subpath(Access::Write, "/work"));
-    p.fs.push(FsRule::new(
-        Access::Protect,
-        FsTarget::Glob(glob("/work/**/.git")),
-    ));
-    let t1 = Target::Linux {
-        tier: Tier::T1,
-        landlock_abi: 8,
-    };
-    let Err(LowerError::Gaps(gaps)) = lower(&p, t1, &allow_all()) else {
+    p.fs.push(on_glob(Access::Hide, "/work/private/**"));
+    p.fs.push(on_glob(Access::Protect, "/work/ci/**"));
+    let plan = linux_plan(&p, T1).unwrap();
+    assert!(plan.deny_globs.is_empty());
+    for mount in [
+        linux::Mount::Mask(path("/work/private")),
+        linux::Mount::ReadOnlyBind(path("/work/ci")),
+    ] {
+        assert!(plan.mounts.contains(&mount), "{:?}", plan.mounts);
+    }
+}
+
+#[test]
+fn protect_and_hide_by_glob_need_mounts_or_an_unwritten_tree() {
+    let mut p = Policy::default();
+    p.fs.push(subpath(Access::Write, "/work"));
+    p.fs.push(on_glob(Access::Protect, "/work/**/ci.yml"));
+    p.fs.push(on_glob(Access::Hide, "/work/**/*.pem"));
+    let Err(LowerError::Gaps(gaps)) = lower(&p, T1, &LowerOptions::default()) else {
         panic!("expected gaps");
     };
-    assert_eq!(gaps[0].construct, Construct::FsGlob);
-    assert_eq!(gaps[0].kind, GapKind::Unsupported);
-    assert!(lower(&p, Target::MacOs, &LowerOptions::default()).is_ok());
+    for construct in [Construct::FsProtect, Construct::FsHide] {
+        assert!(
+            gaps.iter()
+                .any(|g| g.construct == construct && g.kind == GapKind::Approximation),
+            "{gaps:?}"
+        );
+    }
+    let globs = |plan: LinuxPlan| -> Vec<(String, bool)> {
+        let denies = plan.deny_globs.iter();
+        denies
+            .map(|d| (d.glob.as_str().to_owned(), d.hide))
+            .collect()
+    };
+    assert_eq!(
+        globs(linux_plan(&p, T1).unwrap()),
+        [
+            ("/work/**/*.pem".into(), true),
+            ("/work/**/ci.yml".into(), false)
+        ]
+    );
+    // T2 has no mounts: neither holds in a tree the run writes.
+    let refused = refused_construct(linux_plan(&p, T2));
+    assert!(refused.contains(&Construct::FsProtect), "{refused:?}");
+    assert!(refused.contains(&Construct::FsHide), "{refused:?}");
+    // It keeps out what lies in trees the run only reads.
+    let mut p = Policy::default();
+    p.fs.push(subpath(Access::Read, "/work"));
+    p.fs.push(on_glob(Access::Hide, "/work/**/*.pem"));
+    p.waive.insert(HardDenyClass::TrustHandoff);
+    for (written, fine) in [
+        ("/out/**/*.log", true),
+        // Files only: none of them can be renamed.
+        ("/work/*.log", true),
+        ("/work/*/target/**", false),
+    ] {
+        let mut q = p.clone();
+        q.fs.push(on_glob(Access::Write, written));
+        assert_eq!(linux_plan(&q, T2).is_ok(), fine, "{written}");
+    }
+    assert_eq!(
+        globs(linux_plan(&p, T2).unwrap()),
+        [("/work/**/*.pem".into(), true)]
+    );
+}
+
+#[test]
+fn a_glob_reaches_only_what_it_can_match() {
+    // `/home/*/src/*.rs` names no secret; `/home/*/.ss?/*` does.
+    for (text, construct, reaches) in [
+        ("/home/*/src/**/*.rs", Construct::HdSecrets, false),
+        ("/home/*/.ss?/*", Construct::HdSecrets, true),
+        ("/home/u/**/id_*", Construct::HdSecrets, true),
+        ("/proc/cpu*", Construct::ProcOtherProcesses, false),
+        ("/proc/*/status", Construct::ProcOtherProcesses, true),
+        ("/**/status", Construct::ProcOtherProcesses, false),
+    ] {
+        let mut p = Policy::default();
+        p.fs.push(on_glob(Access::Read, text));
+        let options = LowerOptions::default().allow(Construct::FsGlob);
+        let gaps = match lower(&p, T2, &options) {
+            Err(LowerError::Gaps(gaps)) => gaps,
+            other => {
+                assert!(other.is_ok(), "{text}: {other:?}");
+                Vec::new()
+            }
+        };
+        assert_eq!(
+            gaps.iter().any(|g| g.construct == construct),
+            reaches,
+            "{text}: {gaps:?}"
+        );
+    }
 }
 
 #[test]
@@ -399,7 +533,7 @@ fn reading_everything_needs_exactly_the_spawn_snapshot() {
     let mut snapshot = Construct::SPAWN_SNAPSHOT.to_vec();
     snapshot.sort();
     assert_eq!(accepted, snapshot);
-    assert_eq!(snapshot.len(), 8);
+    assert_eq!(snapshot.len(), 10);
     for tier in [Tier::T1, Tier::T2] {
         let target = Target::Linux {
             tier,
@@ -438,7 +572,7 @@ fn reading_everything_needs_exactly_the_spawn_snapshot() {
     // Any other approximation is still refused.
     p.fs.push(FsRule::new(
         Access::Read,
-        FsTarget::Glob(glob("/src/**/*.rs")),
+        FsTarget::Literal(path("/etc/hosts")),
     ));
     assert!(lower(&p, T2, &options).is_err());
 }

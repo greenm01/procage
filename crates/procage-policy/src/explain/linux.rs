@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 
 use super::macos::subpath;
 use super::{Context, Decider, Decision, Op, Verdict};
-use crate::linux::{AccessFs, ClassPaths, LinuxPlan, Mount, RuleTarget};
-use crate::lower::Tier;
+use crate::glob::Glob;
+use crate::linux::{AccessFs, ClassPaths, GlobDeny, LinuxPlan, Mount, RuleTarget};
+use crate::lower::{Tier, plain};
 use crate::path::AbsPath;
 use crate::policy::{Access, FsRule, FsTarget, Policy};
 
@@ -25,8 +26,13 @@ pub const SPAWN_COVER: &str = "covered only if it existed at spawn: class paths 
 pub const PIECEWISE: &str = "the tree around the hidden path is granted entry by entry as \
     listed at spawn: entries added later are denied";
 
-/// The caveat of a glob expanded at spawn.
-pub const GLOB_AT_SPAWN: &str = "the glob is expanded at spawn; later files are not covered";
+/// The caveat of an allow glob.
+pub const GLOB_AT_SPAWN: &str = "the glob is looked up at spawn: a file that matches later gets \
+    no access, and a directory only gives access to what is in it with a glob that ends in /**";
+
+/// The caveat of a protect or hide glob.
+pub const GLOB_DENIED_AT_SPAWN: &str = "the glob is looked up at spawn: what matches later is \
+    not covered";
 
 pub(super) fn right(op: &Op) -> AccessFs {
     match op {
@@ -42,6 +48,25 @@ pub(super) struct Model {
     policy: Policy,
     /// The policy's read, write and exec rules on a path, by path.
     allows: BTreeMap<AbsPath, Vec<FsRule>>,
+}
+
+/// Whether `glob` matches `path` or a directory above it.
+fn matches_above(glob: &Glob, path: &[u8]) -> bool {
+    let mut at = glob.start();
+    let mut names = path
+        .strip_prefix(b"/")
+        .unwrap_or(path)
+        .split(|&b| b == b'/')
+        .filter(|n| !n.is_empty());
+    loop {
+        if glob.matches_at(&at) {
+            return true;
+        }
+        let Some(name) = names.next() else {
+            return false;
+        };
+        at = glob.enter(&at, name);
+    }
 }
 
 fn bytes(p: &AbsPath) -> &[u8] {
@@ -64,9 +89,9 @@ impl Model {
             if let (
                 Access::Read | Access::Write | Access::Exec,
                 FsTarget::Subpath(p) | FsTarget::Literal(p),
-            ) = (rule.access, &rule.target)
+            ) = (rule.access, plain(&rule.target))
             {
-                allows.entry(p.clone()).or_default().push(rule.clone());
+                allows.entry(p).or_default().push(rule.clone());
             }
         }
         Model {
@@ -92,15 +117,27 @@ impl Model {
         }
     }
 
-    /// The trees the T1 walk searches for class names: every rule that
-    /// grants writing.
-    fn writable<'a>(&'a self, context: &'a Context) -> impl Iterator<Item = &'a [u8]> + 'a {
+    /// The trees around `path` that the T1 walk searches for class names:
+    /// of every rule that grants writing there.
+    fn writable<'a>(
+        &'a self,
+        path: &'a [u8],
+        context: &'a Context,
+    ) -> impl Iterator<Item = Vec<u8>> + 'a {
         self.plan
             .landlock
             .rules
             .iter()
             .filter(|r| r.access.contains(AccessFs::WRITE_FILE))
-            .filter_map(move |r| self.target_path(&r.target, context))
+            .filter_map(move |r| match &r.target {
+                RuleTarget::ExpandGlob(g) => g
+                    .matches(path)
+                    .then(|| g.root().map(|p| p.as_bytes().to_vec()))?,
+                target => self
+                    .target_path(target, context)
+                    .filter(|w| subpath(path, w))
+                    .map(<[u8]>::to_vec),
+            })
     }
 
     /// Whether a class covers `path` (homes, system paths, and on T1 the
@@ -113,20 +150,19 @@ impl Model {
                 .any(|rel| subpath(path, &joined(bytes(h), rel)))
         });
         let system = class.system.iter().any(|p| subpath(path, bytes(p)));
-        let writable = self.t1() && self.writable(context).any(|w| subpath(path, w));
+        let writable = self.t1() && self.writable(path, context).next().is_some();
         // `d/name` at or above `path`: found by the walk, or above the root
         // of the writable tree. A name that holds worktrees is covered whole
         // where the walk finds it, so one inside a wider tree is too.
         let anywhere = writable
             && (class.named(path).is_some()
-                || self.writable(context).any(|w| {
-                    subpath(path, w)
-                        && class.worktrees.iter().any(|dir| {
-                            let name = dir.split('/').next().unwrap_or(dir);
-                            path.get(w.len()..).is_some_and(|below| {
-                                below.split(|&b| b == b'/').any(|c| c == name.as_bytes())
-                            })
+                || self.writable(path, context).any(|w| {
+                    class.worktrees.iter().any(|dir| {
+                        let name = dir.split('/').next().unwrap_or(dir);
+                        path.get(w.len()..).is_some_and(|below| {
+                            below.split(|&b| b == b'/').any(|c| c == name.as_bytes())
                         })
+                    })
                 }));
         // The git structure the T1 walk covers: control files of submodule
         // and worktree git directories under a writable tree.
@@ -143,22 +179,43 @@ impl Model {
 
     /// The policy rule a mount or sibling list comes from.
     fn rule_for(&self, path: &AbsPath, access: Access) -> Decider {
-        self.policy
-            .fs
-            .iter()
-            .find(|r| {
-                r.access == access
-                    && matches!(&r.target, FsTarget::Subpath(p) | FsTarget::Literal(p) if p == path)
-            })
-            .cloned()
-            .map_or(Decider::Layer, Decider::Rule)
+        self.rule_where(|r| {
+            r.access == access
+                && matches!(
+                    plain(&r.target),
+                    FsTarget::Subpath(p) | FsTarget::Literal(p) if p == *path
+                )
+        })
+    }
+
+    fn rule_where(&self, is: impl Fn(&FsRule) -> bool) -> Decider {
+        let rule = self.policy.fs.iter().find(|r| is(r));
+        rule.cloned().map_or(Decider::Layer, Decider::Rule)
+    }
+
+    /// The policy rule a glob's covers come from.
+    pub(super) fn deny_rule(&self, deny: &GlobDeny) -> Decider {
+        let access = if deny.hide {
+            Access::Hide
+        } else {
+            Access::Protect
+        };
+        self.rule_where(|r| {
+            r.access == access && matches!(&r.target, FsTarget::Glob(g) if *g == deny.glob)
+        })
     }
 
     /// Who an allowing Landlock rule on `path` with `access` comes from.
     pub(super) fn origin(&self, target: &RuleTarget, need: AccessFs) -> Decider {
         let p = match target {
             RuleTarget::Grant(name) => return Decider::Grant(name.clone()),
-            RuleTarget::ExpandGlob(_) => return Decider::Layer,
+            RuleTarget::ExpandGlob(g) => {
+                let handled = self.plan.landlock.handled_fs;
+                return self.rule_where(|r| {
+                    matches!(&r.target, FsTarget::Glob(own) if own == g)
+                        && crate::linux::rights(r.access, handled).contains(need)
+                });
+            }
             RuleTarget::Program => return Decider::Setting("exec"),
             RuleTarget::Path(p) | RuleTarget::WriteFile(p) | RuleTarget::PathIfExists(p) => p,
         };
@@ -213,6 +270,11 @@ impl Model {
                 _ => {}
             }
         }
+        for deny in &self.plan.deny_globs {
+            if (deny.hide || need == AccessFs::WRITE_FILE) && matches_above(&deny.glob, p) {
+                return denied(self.deny_rule(deny), Some(GLOB_DENIED_AT_SPAWN));
+            }
+        }
         for hidden in &self.plan.hide_by_siblings {
             if subpath(p, bytes(hidden)) {
                 return denied(self.rule_for(hidden, Access::Hide), Some(PIECEWISE));
@@ -232,10 +294,7 @@ impl Model {
             }
             let (root, caveat) = match &rule.target {
                 RuleTarget::ExpandGlob(g) => {
-                    let Some(re) = super::regex::Regex::new(&g.to_sbpl_regex()) else {
-                        return Verdict::not_modelled();
-                    };
-                    if !re.is_match(p) {
+                    if !g.matches(p) {
                         continue;
                     }
                     (None, Some(GLOB_AT_SPAWN))

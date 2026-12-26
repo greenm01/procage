@@ -482,13 +482,22 @@ impl core::panic::unwind_safe::UnwindSafe for procage_policy::glob::GlobError
 pub struct procage_policy::glob::Glob
 impl procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::as_str(&self) -> &str
+pub fn procage_policy::glob::Glob::enter(&self, &procage_policy::glob::GlobAt, &[u8]) -> procage_policy::glob::GlobAt
+pub fn procage_policy::glob::Glob::escape(&str) -> alloc::string::String
 pub fn procage_policy::glob::Glob::has_wildcard(&self) -> bool
+pub fn procage_policy::glob::Glob::is_tree(&self) -> bool
 pub fn procage_policy::glob::Glob::literal_chars(&self) -> impl core::iter::traits::iterator::Iterator<Item = char> + '_
 pub fn procage_policy::glob::Glob::matches(&self, &[u8]) -> bool
+pub fn procage_policy::glob::Glob::matches_at(&self, &procage_policy::glob::GlobAt) -> bool
 pub fn procage_policy::glob::Glob::matches_folded(&self, &[u8]) -> bool
 pub fn procage_policy::glob::Glob::new(&str) -> core::result::Result<Self, procage_policy::glob::GlobError>
+pub fn procage_policy::glob::Glob::overlaps(&self, &procage_policy::glob::Glob) -> bool
+pub fn procage_policy::glob::Glob::root(&self) -> core::option::Option<procage_policy::path::AbsPath>
+pub fn procage_policy::glob::Glob::start(&self) -> procage_policy::glob::GlobAt
+pub fn procage_policy::glob::Glob::subpath(&self) -> core::option::Option<procage_policy::path::AbsPath>
 pub fn procage_policy::glob::Glob::to_sbpl_regex(&self) -> alloc::string::String
 pub fn procage_policy::glob::Glob::to_sbpl_regex_folded(&self) -> alloc::string::String
+pub fn procage_policy::glob::Glob::under(&self, &procage_policy::path::AbsPath) -> core::option::Option<procage_policy::glob::Glob>
 impl core::clone::Clone for procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::clone(&self) -> Self
 impl core::cmp::Eq for procage_policy::glob::Glob
@@ -529,6 +538,26 @@ impl core::marker::Unpin for procage_policy::glob::Glob
 impl core::marker::UnsafeUnpin for procage_policy::glob::Glob
 impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::glob::Glob
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::glob::Glob
+pub struct procage_policy::glob::GlobAt(_)
+impl procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::is_dead(&self) -> bool
+impl core::clone::Clone for procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::clone(&self) -> Self
+impl core::cmp::Eq for procage_policy::glob::GlobAt
+impl core::cmp::PartialEq for procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::eq(&self, &Self) -> bool
+impl core::fmt::Debug for procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for procage_policy::glob::GlobAt
+impl core::marker::Forget for procage_policy::glob::GlobAt
+impl core::marker::Freeze for procage_policy::glob::GlobAt
+impl core::marker::Move for procage_policy::glob::GlobAt
+impl core::marker::Send for procage_policy::glob::GlobAt
+impl core::marker::Sync for procage_policy::glob::GlobAt
+impl core::marker::Unpin for procage_policy::glob::GlobAt
+impl core::marker::UnsafeUnpin for procage_policy::glob::GlobAt
+impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::glob::GlobAt
+impl core::panic::unwind_safe::UnwindSafe for procage_policy::glob::GlobAt
 pub const procage_policy::glob::REGEX_META: &[char]
 pub mod procage_policy::linux
 pub mod procage_policy::linux::endpoint
@@ -1129,6 +1158,54 @@ impl core::marker::Unpin for procage_policy::linux::ClassPaths
 impl core::marker::UnsafeUnpin for procage_policy::linux::ClassPaths
 impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::linux::ClassPaths
 impl core::panic::unwind_safe::UnwindSafe for procage_policy::linux::ClassPaths
+pub struct procage_policy::linux::GlobAt(_)
+impl procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::is_dead(&self) -> bool
+impl core::clone::Clone for procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::clone(&self) -> Self
+impl core::cmp::Eq for procage_policy::glob::GlobAt
+impl core::cmp::PartialEq for procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::eq(&self, &Self) -> bool
+impl core::fmt::Debug for procage_policy::glob::GlobAt
+pub fn procage_policy::glob::GlobAt::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for procage_policy::glob::GlobAt
+impl core::marker::Forget for procage_policy::glob::GlobAt
+impl core::marker::Freeze for procage_policy::glob::GlobAt
+impl core::marker::Move for procage_policy::glob::GlobAt
+impl core::marker::Send for procage_policy::glob::GlobAt
+impl core::marker::Sync for procage_policy::glob::GlobAt
+impl core::marker::Unpin for procage_policy::glob::GlobAt
+impl core::marker::UnsafeUnpin for procage_policy::glob::GlobAt
+impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::glob::GlobAt
+impl core::panic::unwind_safe::UnwindSafe for procage_policy::glob::GlobAt
+#[non_exhaustive] pub struct procage_policy::linux::GlobDeny
+pub procage_policy::linux::GlobDeny::glob: procage_policy::glob::Glob
+pub procage_policy::linux::GlobDeny::hide: bool
+impl procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::new(procage_policy::glob::Glob, bool) -> procage_policy::linux::GlobDeny
+impl core::clone::Clone for procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::clone(&self) -> Self
+impl core::cmp::Eq for procage_policy::linux::GlobDeny
+impl core::cmp::Ord for procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for procage_policy::linux::GlobDeny
+pub fn procage_policy::linux::GlobDeny::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for procage_policy::linux::GlobDeny
+impl core::marker::Forget for procage_policy::linux::GlobDeny
+impl core::marker::Freeze for procage_policy::linux::GlobDeny
+impl core::marker::Move for procage_policy::linux::GlobDeny
+impl core::marker::Send for procage_policy::linux::GlobDeny
+impl core::marker::Sync for procage_policy::linux::GlobDeny
+impl core::marker::Unpin for procage_policy::linux::GlobDeny
+impl core::marker::UnsafeUnpin for procage_policy::linux::GlobDeny
+impl core::panic::unwind_safe::RefUnwindSafe for procage_policy::linux::GlobDeny
+impl core::panic::unwind_safe::UnwindSafe for procage_policy::linux::GlobDeny
 #[non_exhaustive] pub struct procage_policy::linux::Landlock
 pub procage_policy::linux::Landlock::handled_fs: procage_policy::linux::AccessFs
 pub procage_policy::linux::Landlock::handled_net: procage_policy::linux::AccessNet
@@ -1217,6 +1294,7 @@ impl core::panic::unwind_safe::UnwindSafe for procage_policy::linux::Layer
 #[non_exhaustive] pub struct procage_policy::linux::LinuxPlan
 pub procage_policy::linux::LinuxPlan::classes: alloc::vec::Vec<procage_policy::linux::ClassPaths>
 pub procage_policy::linux::LinuxPlan::degradations: alloc::vec::Vec<procage_policy::lower::Degradation>
+pub procage_policy::linux::LinuxPlan::deny_globs: alloc::vec::Vec<procage_policy::linux::GlobDeny>
 pub procage_policy::linux::LinuxPlan::hide_by_siblings: alloc::vec::Vec<procage_policy::path::AbsPath>
 pub procage_policy::linux::LinuxPlan::hygiene: procage_policy::lower::Hygiene
 pub procage_policy::linux::LinuxPlan::landlock: procage_policy::linux::Landlock
@@ -1454,6 +1532,7 @@ pub const procage_policy::linux::SOCK_TYPE_MASK: u32
 pub const procage_policy::linux::TERMINAL_ACCESS: procage_policy::linux::AccessFs
 pub const procage_policy::linux::TIOCLINUX: u64
 pub const procage_policy::linux::TIOCSTI: u64
+pub fn procage_policy::linux::glob_reaches(&procage_policy::glob::Glob, &str) -> bool
 pub fn procage_policy::linux::handled_fs(u8) -> procage_policy::linux::AccessFs
 pub fn procage_policy::linux::handled_net(u8) -> procage_policy::linux::AccessNet
 pub fn procage_policy::linux::may_overlap(&str, &[u8]) -> bool
@@ -5009,13 +5088,22 @@ impl core::panic::unwind_safe::UnwindSafe for procage_policy::policy::FsRule
 pub struct procage_policy::Glob
 impl procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::as_str(&self) -> &str
+pub fn procage_policy::glob::Glob::enter(&self, &procage_policy::glob::GlobAt, &[u8]) -> procage_policy::glob::GlobAt
+pub fn procage_policy::glob::Glob::escape(&str) -> alloc::string::String
 pub fn procage_policy::glob::Glob::has_wildcard(&self) -> bool
+pub fn procage_policy::glob::Glob::is_tree(&self) -> bool
 pub fn procage_policy::glob::Glob::literal_chars(&self) -> impl core::iter::traits::iterator::Iterator<Item = char> + '_
 pub fn procage_policy::glob::Glob::matches(&self, &[u8]) -> bool
+pub fn procage_policy::glob::Glob::matches_at(&self, &procage_policy::glob::GlobAt) -> bool
 pub fn procage_policy::glob::Glob::matches_folded(&self, &[u8]) -> bool
 pub fn procage_policy::glob::Glob::new(&str) -> core::result::Result<Self, procage_policy::glob::GlobError>
+pub fn procage_policy::glob::Glob::overlaps(&self, &procage_policy::glob::Glob) -> bool
+pub fn procage_policy::glob::Glob::root(&self) -> core::option::Option<procage_policy::path::AbsPath>
+pub fn procage_policy::glob::Glob::start(&self) -> procage_policy::glob::GlobAt
+pub fn procage_policy::glob::Glob::subpath(&self) -> core::option::Option<procage_policy::path::AbsPath>
 pub fn procage_policy::glob::Glob::to_sbpl_regex(&self) -> alloc::string::String
 pub fn procage_policy::glob::Glob::to_sbpl_regex_folded(&self) -> alloc::string::String
+pub fn procage_policy::glob::Glob::under(&self, &procage_policy::path::AbsPath) -> core::option::Option<procage_policy::glob::Glob>
 impl core::clone::Clone for procage_policy::glob::Glob
 pub fn procage_policy::glob::Glob::clone(&self) -> Self
 impl core::cmp::Eq for procage_policy::glob::Glob
@@ -5193,6 +5281,7 @@ impl core::panic::unwind_safe::UnwindSafe for procage_policy::Lift
 #[non_exhaustive] pub struct procage_policy::LinuxPlan
 pub procage_policy::LinuxPlan::classes: alloc::vec::Vec<procage_policy::linux::ClassPaths>
 pub procage_policy::LinuxPlan::degradations: alloc::vec::Vec<procage_policy::lower::Degradation>
+pub procage_policy::LinuxPlan::deny_globs: alloc::vec::Vec<procage_policy::linux::GlobDeny>
 pub procage_policy::LinuxPlan::hide_by_siblings: alloc::vec::Vec<procage_policy::path::AbsPath>
 pub procage_policy::LinuxPlan::hygiene: procage_policy::lower::Hygiene
 pub procage_policy::LinuxPlan::landlock: procage_policy::linux::Landlock

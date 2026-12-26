@@ -14,13 +14,13 @@
 //! caller's `$HOME`, or homes added through the cage options) are checked
 //! here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use procage_policy::linux::{ClassPaths, may_overlap};
 use procage_policy::{
-    CapabilityGap, Construct, Degradation, GapKind, HardDenyClass, LinuxPlan, LowerOptions, Target,
-    Tier,
+    CapabilityGap, Construct, Degradation, GapKind, Glob, HardDenyClass, LinuxPlan, LowerOptions,
+    Target, Tier,
 };
 
 use crate::{CageError, SpawnError};
@@ -98,11 +98,29 @@ fn reaches(class: &ClassPaths, patterns: &[String], path: &Path, writes: bool) -
             .any(|p| may_overlap(p, path.as_os_str().as_encoded_bytes()))
 }
 
+/// Whether a rule on `glob` reaches a path of `class` in a home the lowering
+/// does not know.
+fn glob_reaches(class: &ClassPaths, homes: &[PathBuf], glob: &Glob, writes: bool) -> bool {
+    (class.hide || writes)
+        && homes
+            .iter()
+            .filter(|h| !known(h))
+            .any(|h| match h.to_str() {
+                Some(home) => class.home.iter().any(|rel| {
+                    let pattern = format!("{}/{rel}", Glob::escape(home));
+                    procage_policy::linux::glob_reaches(glob, &pattern)
+                }),
+                None => true,
+            })
+}
+
 /// The capability gaps (or, when allowed, degradations) for rules of `plan`
-/// that reach class paths in homes the lowering does not know.
+/// (on paths, and on globs) that reach class paths in homes the lowering
+/// does not know.
 pub(crate) fn home_gaps(
     plan: &mut LinuxPlan,
     rules: &[(PathBuf, bool)],
+    globs: &[(Glob, bool)],
     homes: &[PathBuf],
     options: &LowerOptions,
     target: Target,
@@ -110,14 +128,20 @@ pub(crate) fn home_gaps(
     let mut gaps = Vec::new();
     for class in &plan.classes {
         let patterns = extra_patterns(class, homes);
-        if !rules.iter().any(|(p, w)| reaches(class, &patterns, p, *w)) {
+        let glob = |write: bool| {
+            globs
+                .iter()
+                .any(|(g, w)| (*w || !write) && glob_reaches(class, homes, g, *w))
+        };
+        if !rules.iter().any(|(p, w)| reaches(class, &patterns, p, *w)) && !glob(false) {
             continue;
         }
         let construct = Construct::of_class(class.class);
         // T1 masks; T2 hides piecewise, which a write rule defeats.
         let written = rules
             .iter()
-            .any(|(p, w)| *w && reaches(class, &patterns, p, true));
+            .any(|(p, w)| *w && reaches(class, &patterns, p, true))
+            || glob(true);
         let note = match plan.tier {
             Tier::T1 => {
                 Some("paths that exist at spawn are masked; paths created later are not covered")
@@ -207,6 +231,17 @@ pub(crate) fn find(path: &Path) -> Result<Found, SpawnError> {
     }
 }
 
+/// The directory to keep out because `dir` cannot be listed: what it holds
+/// is unknown, and its owner, whom the child runs as, can open it again.
+/// `None` for another user's.
+pub(crate) fn unlisted(dir: PathBuf) -> Result<Option<PathBuf>, SpawnError> {
+    Ok(match find(&dir)? {
+        Found::Closed(above) => Some(above),
+        Found::Present if owned(&dir) => Some(dir),
+        Found::Present | Found::Absent => None,
+    })
+}
+
 /// The links the kernel follows in one path.
 const MAX_LINKS: usize = 40;
 
@@ -259,11 +294,12 @@ fn cover_found(
 /// renamed: without them the child moves a directory above the target away
 /// and makes the path anew.
 pub(crate) fn anchors(targets: &[PathBuf], writable: &[PathBuf]) -> Vec<(PathBuf, Cover)> {
+    let writable: HashSet<&Path> = writable.iter().map(PathBuf::as_path).collect();
     let mut out: Vec<(PathBuf, Cover)> = targets
         .iter()
         .filter_map(|t| std::fs::canonicalize(t).ok())
         .flat_map(|t| t.ancestors().skip(1).map(PathBuf::from).collect::<Vec<_>>())
-        .filter(|a| writable.iter().any(|w| a.starts_with(w) && a != w))
+        .filter(|a| a.ancestors().skip(1).any(|w| writable.contains(w)))
         .map(|a| (a, Cover::Pin))
         .collect();
     out.sort();
@@ -422,12 +458,7 @@ fn walk(
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                // What it holds is unknown, and its owner can open it again.
-                match find(&dir)? {
-                    Found::Closed(above) => out.push((above, Cover::Hide)),
-                    Found::Present if owned(&dir) => out.push((dir, Cover::Hide)),
-                    Found::Present | Found::Absent => {}
-                }
+                out.extend(unlisted(dir)?.map(|d| (d, Cover::Hide)));
                 continue;
             }
             Err(error) => return Err(SpawnError::Path { path: dir, error }),

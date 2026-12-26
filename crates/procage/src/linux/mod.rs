@@ -4,6 +4,7 @@
 mod cgroup;
 mod child;
 mod classes;
+mod globs;
 mod probe;
 mod seccomp;
 mod services;
@@ -480,9 +481,14 @@ impl Cage {
             && policy.process.signals == procage_policy::Signals::SelfAndChildren;
         let homes = classes::homes(&options.homes);
         let rules = spawn::rule_paths(&plan);
+        let globs = spawn::rule_globs(&plan);
+        // Where the links and the cgroups are concerned, a glob is the
+        // directory its search starts in.
+        let mut places = rules.clone();
+        places.extend(globs.iter().map(|(g, w)| (globs::root(g), *w)));
         let cgroup = match policy.limits.run_memory_bytes {
             Some(limit) => Some(Arc::new(
-                run_cgroups(limit, options.cgroup.as_deref(), &rules).map_err(|why| {
+                run_cgroups(limit, options.cgroup.as_deref(), &places).map_err(|why| {
                     CageError::Lower(LowerError::Gaps(vec![run_memory_gap(target, why)]))
                 })?,
             )),
@@ -491,8 +497,18 @@ impl Cage {
         // A rule reaches a home by its spelling or through a link.
         let mut reached = rules.clone();
         reached.extend(rules.iter().map(|(p, w)| (spawn::resolved(p), *w)));
-        classes::home_gaps(&mut plan, &reached, &homes, &options.lower, target)?;
-        proc_links(&mut plan, &rules, &options.lower.allow_degrade, target)?;
+        let declared = Arc::new(spawn::declare(&mut plan)?);
+        let mut spelled = globs;
+        spelled.extend(spawn::rule_globs(&plan));
+        classes::home_gaps(
+            &mut plan,
+            &reached,
+            &spelled,
+            &homes,
+            &options.lower,
+            target,
+        )?;
+        proc_links(&mut plan, &places, &options.lower.allow_degrade, target)?;
         let runtime = services::runtime_dirs(&options.runtime_dirs);
         if !plan.service_sockets.is_empty() {
             let found = services::find(
@@ -520,7 +536,6 @@ impl Cage {
         }
         #[cfg(feature = "proxy")]
         let proxied = crate::proxied::for_policy(policy, options);
-        let declared = Arc::new(spawn::declare(&mut plan));
         let facts = Arc::new(facts(policy, options, &plan, &[]));
         let audit = Arc::new(cage_audit(policy, options, &plan, &homes)?);
         let explainer = Arc::new(crate::explain::Lazy::new(
@@ -1216,18 +1231,20 @@ impl Cage {
         } else {
             None
         };
+        let matches = globs::look_up(&self.plan, self.walk_limit)?;
         let ruleset = spawn::ruleset(
             &self.plan,
             &bound,
             pty.as_ref().map(crate::Pty::device),
-            &self.hidden_piecewise()?,
+            &self.hidden_piecewise(&matches)?,
+            &matches,
             self.walk_limit,
             allowance.as_ref(),
         )?;
         let mut introduced = None;
         let isolate = match self.plan.namespaces {
             Some(ns) => {
-                let writable = spawn::writable(&self.plan, &bound)?;
+                let writable = spawn::writable(&self.plan, &bound, &matches)?;
                 let mut covers = classes::t1_covers(
                     &self.plan.classes,
                     &self.homes,
@@ -1238,11 +1255,15 @@ impl Cage {
                     covers.extend(self.socket_masks(&covers)?);
                 }
                 covers.extend(service_covers);
+                let denied = globs::covers(&self.plan, &matches);
+                let named: Vec<PathBuf> = denied.iter().map(|(p, _)| p.clone()).collect();
+                covers.extend(denied);
                 // What the policy itself protects or hides, and every hidden
                 // path, keeps its place.
                 let fixed: Vec<PathBuf> = self
                     .declared
                     .keys()
+                    .chain(&named)
                     .chain(
                         covers
                             .iter()
@@ -1271,7 +1292,17 @@ impl Cage {
                 };
                 let mut mounts = spawn::mounts(&self.plan, &self.declared, &covers)?;
                 let mut trees = None;
-                if let Some(mut open) = spawn::writable_mounts(&writable)? {
+                // A mount for each file a write glob matches would be too
+                // many: the directory its search starts in stays writable,
+                // and Landlock decides below it.
+                let mut open = writable;
+                open.extend(
+                    spawn::rule_globs(&self.plan)
+                        .iter()
+                        .filter(|(_, writes)| *writes)
+                        .map(|(g, _)| globs::root(g)),
+                );
+                if let Some(mut open) = spawn::writable_mounts(&open)? {
                     trees = Some(sys::Trees::of(&open));
                     open.append(&mut mounts);
                     mounts = open;
@@ -1323,7 +1354,7 @@ impl Cage {
     /// A path that is, or lies behind, a link is kept out under its own name
     /// and its target's, and one behind a closed directory of the caller's
     /// with that directory.
-    fn hidden_piecewise(&self) -> Result<Vec<PathBuf>, SpawnError> {
+    fn hidden_piecewise(&self, matches: &globs::Matches) -> Result<Vec<PathBuf>, SpawnError> {
         use std::os::unix::ffi::OsStrExt;
         if self.plan.namespaces.is_some() {
             return Ok(Vec::new());
@@ -1331,13 +1362,16 @@ impl Cage {
         let to_path =
             |p: &procage_policy::AbsPath| PathBuf::from(std::ffi::OsStr::from_bytes(p.as_bytes()));
         let mut out: Vec<PathBuf> = self.plan.hide_by_siblings.iter().map(to_path).collect();
+        for deny in self.plan.deny_globs.iter().filter(|d| d.hide) {
+            out.extend(matches.denied(&deny.glob).cloned());
+        }
         for class in self.plan.classes.iter().filter(|c| c.hide) {
             for home in &self.homes {
                 out.extend(class.home.iter().map(|rel| home.join(rel)));
             }
             out.extend(class.system.iter().map(to_path));
         }
-        let mut hidden = Vec::new();
+        let mut hidden: Vec<PathBuf> = matches.closed.iter().cloned().collect();
         for path in out {
             match classes::find(&path)? {
                 classes::Found::Present => {
