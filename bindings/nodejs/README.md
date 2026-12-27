@@ -31,9 +31,9 @@ unprivileged user namespaces cannot protect them at all and says so;
 `relax: ["waive:trust-handoff"]` accepts that. `agent_readonly` needs neither.
 
 `agent_workspace` lets the command read and write the workspace (the
-policy's `workdir`, where its runs start; `policy.workspace` reads it), run the system's programs and nothing else: no
-network, no secrets of the user's home, no writes outside the workspace.
-Other presets: `minimal`, `agent_readonly`, `build` (adds TCP on
+policy's `workdir`, where its runs start; `policy.workspace` reads it), run
+the system's programs and nothing else: no network, no secrets of the user's
+home, no writes outside the workspace. Other presets: `minimal`, `agent_readonly`, `build` (adds TCP on
 loopback). `Policy.fromJSON` loads any policy in procage's
 [policy format](https://hupe1980.github.io/procage/docs/policies/).
 
@@ -96,8 +96,9 @@ signal stops the iteration, not the run. Each violation has `pid`, `process`,
 files out on Linux and costs nothing there. `decidePath: (open) => …` answers,
 on Linux, each open the policy does not grant while the program waits.
 
-A run ends, and every process it started is killed, on `kill()`, `close()`, disposal, an aborted signal, a timeout,
-garbage collection, or the exit of the Node process.
+A run ends, and every process it started is killed, on `kill()`, `close()`,
+disposal, an aborted signal, a timeout, garbage collection, or the exit of
+the Node process.
 
 ## Suggest, explain, diff, a terminal
 
@@ -135,7 +136,9 @@ All extend `ProcageError`: `PolicyError`, `CapabilityGapError`,
 `UnsupportedError`, `AlreadySandboxedError` (the caller is itself
 sandboxed, macOS), `GrantError`, `SpawnError`, `TimeoutError`, `ExitError`.
 Each has `hint`: what to do about it, or `null` (a remedy that lifts a
-protection says so). When the host cannot enforce part of a policy, `CapabilityGapError` names
+protection says so).
+
+When the host cannot enforce part of a policy, `CapabilityGapError` names
 the option that would accept each gap, for example on Linux:
 
 ```text
@@ -145,7 +148,7 @@ exec-program: new Cage(policy, { allow: ["exec-program"] }) accepts it
 ```
 
 Nothing is accepted unless you pass it or the policy names it
-(`policy.accept`). Presets version 4 accept `grant-tmpdir`, so
+(`policy.accept`). Presets accept `grant-tmpdir`, so
 `agent_readonly` needs no option on any OS or tier.
 
 ## An agent's shell tool

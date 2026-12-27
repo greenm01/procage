@@ -113,7 +113,7 @@ Notes:
 With `CageOptions::with_file_violations` the filter also hands over each call that opens, executes or truncates a file, or makes, removes, renames or links one. The supervisor reads the path, resolves it as the caller would, and asks the cage's plan what [`explain`](@/docs/explain.md) would answer. Then **the kernel decides**, whatever was worked out: a program that changes the path in the meantime changes the report, never its access.
 
 - **What an entry says.** The operation is the system call (`openat`, `unlinkat`, …), `kind` is `Read`, `Write` or `Exec`, the target is the real path, and `denied_by` the rule: `NotGranted`, `Hide`, `Protect`, `HardDeny(class)` or `Layer`. Match on `kind`, which is the same on every system. A file that is missing, or that your own user cannot open either, is no denial.
-- **What is missing.** Files below `/proc`, and changes of a file's mode, owner, times or attributes.
+- **What is missing.** Files below `/proc`, and changes of a file's mode, owner, times or attributes. On tier T1 a program that looks before it opens (`stat`) finds no file at a hidden path and never opens it, so there is nothing to report.
 - **What it costs.** Every open waits for the supervisor, allowed or not: some 5 µs on Linux 6.6 and later, about 30 µs before. Leave it off for a build nobody watches.
 - **Where it works.** Where your process may supervise its children (it needs `pidfd_getfd`, as [proxy-only networking on tier T2](@/docs/linux.md#loopback-and-proxy-only-networking) does). Under Docker's default seccomp profile it may not: the record then covers system calls only, and its coverage says so.
 
@@ -156,7 +156,12 @@ From Python: `Cage(policy, decide_path=fn)` ([Python](@/docs/python.md)). From N
 
 `suggestion.weakens()` is true for every change that lifts a protection rather than granting a path; a suggestion displays as a sentence naming the path and the access. The child chooses what it attempts, so it can provoke denials meant to draw an approval (a shell start-up file, a hook directory): show the suggestion as it is and treat a weakening one as such.
 
-`explain::diff(&old, &new, …)` shows exactly the applied rule (with the base's metadata reads on the way to its path), and the next run's receipt carries the new policy digest and any waiver. A lossy macOS record loses the suggestions of the denials it lost. On Linux file suggestions need `with_file_violations`, and the next cage needs `fs-literal` accepted (`LowerOptions::allow`): a literal rule binds to the file that exists at spawn there: for a write rule whose file is missing while its directory exists, the spawn first creates it empty (mode `0600`, never through a link at its name), so a suggestion for a file not yet created grants exactly that file and not its directory. A read or exec rule's file, or a write rule's directory, must still exist, or the spawn fails.
+`explain::diff(&old, &new, …)` shows exactly the applied rule (with the base's metadata reads on the way to its path), and the next run's receipt carries the new policy digest and any waiver.
+
+On Linux:
+
+- file suggestions need `with_file_violations`, and the next cage needs `fs-literal` accepted (`LowerOptions::allow`), since a literal rule binds to the file that exists at spawn;
+- for a write rule whose file is missing, the spawn first creates it empty (mode `0600`, never through a link), so the grant covers exactly that file and not its directory. Its directory, and the file of a read or exec rule, must exist, or the spawn fails.
 
 ## Diagnostic, not enforcement
 

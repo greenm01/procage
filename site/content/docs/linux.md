@@ -236,14 +236,13 @@ While the limit is set, `clone3` fails with `ENOSYS` even with the `namespaces` 
 
 ## Limits
 
-- No private `/proc` (Docker refuses mounting a fresh one, and T1's PID namespace leaves the host's in place): reaching other processes' `/proc` entries is an [approximation](#reading-everything-except-secrets). On T2 there is no PID namespace: below Landlock ABI 6 the run's [seccomp supervisor](#signals-below-landlock-abi-6), which needs `pidfd_getfd`, keeps signals within the run.
+- No private `/proc`: reaching other processes' entries is an [approximation](#reading-everything-except-secrets).
 - On T2 with `Lifetime::Tree`, a descendant that double-forks into a session of its own outlives the run; on T2 a caller that dies takes only the child with it.
-- `limits.data_bytes` limits each process (`RLIMIT_DATA`), not the run: a program that forks may use it once per process. [`limits.run_memory_bytes`](#memory-limit-for-the-run) limits the run, given a cgroup.
-- Loopback networking is TCP only: UDP sockets are refused. Programs that ignore the proxy variables reach the network only on T1. Loopback networking, and proxy-only networking on T2 (which needs a [proxy of the cage's own](@/docs/proxy.md)), need [`pidfd_getfd`](#loopback-and-proxy-only-networking): a gap where the parent may not take the child's descriptors.
-- Protect, and hide inside a writable tree, are gaps on T2. [Globs](#globs) cover what matches when the run starts, on both tiers.
+- Loopback networking is TCP only. It, and proxy-only networking on T2, need [`pidfd_getfd`](#loopback-and-proxy-only-networking). Programs that ignore the proxy variables reach the network only on T1.
+- Protect, and hide inside a writable tree, are gaps on T2.
 - Below Landlock ABI 2 no file moves or links between directories (`EXDEV`). From ABI 2 they do within a writable tree, and on T2 between them and the run's `TMPDIR`; Landlock refuses a move that would give a file a right it lacks, or take it out of a read-only tree.
 - The probe is cached per process, not per boot.
-- Case-folding directories (ext4 `casefold`) are untested: no lane has one. Landlock rules and the T1 mounts follow inodes, not spellings; how the data-class names found at spawn match in such a directory is not measured.
+- Case-folding directories (ext4 `casefold`) are untested.
 
 ## Options
 

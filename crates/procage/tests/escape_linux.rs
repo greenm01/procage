@@ -1516,6 +1516,8 @@ fn r09_the_build_preset_serves_on_loopback() {
 /// Landlock keeps the daemon socket out on both tiers, exactly.
 #[test]
 fn r09_unix_sockets_reach_only_their_paths() {
+    // Its spawns cover every listening socket, also one of r33 that moves.
+    let _turn = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::linux::net::SocketAddrExt;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2944,6 +2946,7 @@ fn r34_fit_waives_by_name() {
 /// without a cover, so a T2 cage with the network on exists beside them.
 #[test]
 fn r34_the_ip_network_keeps_every_unix_socket_out() {
+    let _turn = PLANTED.lock().unwrap_or_else(|e| e.into_inner());
     let _turn = ABSTRACT.lock().unwrap_or_else(|e| e.into_inner());
     let (d, _listeners) = runtime_with("r34-ip", &["bus", "docker.sock"]);
     let name = format!("/tmp/dbus-procage-r34-ip-{}", std::process::id());

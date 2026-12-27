@@ -4,6 +4,15 @@
 
 Install: `cargo add procage` (Rust), `pip install procage` (Python 3.11+), `npm install procage` (Node.js 22.12+), `brew install hupe1980/tap/procage` or `cargo install procage --features cli` (the `procage` command). Platforms: macOS (Apple silicon) and Linux 5.13+. Pre-1.0.
 
+Key facts:
+
+- Rust: `Cage::new(&presets::agent_readonly(&workspace))?.output(&mut cmd)?`. Python: `procage.run(procage.Policy.preset("agent_readonly", workspace=ws), ["make"])`. Node.js: `await run(Policy.preset("agent_readonly", { workspace }), ["make"])`. Shell: `procage run --preset agent_readonly --workspace . -- make`.
+- Presets: `minimal`, `agent_readonly`, `agent_workspace`, `build`. On Linux a writable workspace needs consent: `accept_spawn_snapshot` on tier T1, a waiver of `trust-handoff` on tier T2.
+- Linux tiers: T1 (user namespaces, Landlock, seccomp) and T2 (Landlock and seccomp, for example in Docker). procage picks the strongest the host allows.
+- Denied in every policy unless waived by name: credentials such as `~/.ssh`, git hooks, shell startup files, agent and editor configuration, launch agents, container engine sockets.
+- Your code can approve hosts at run time on macOS and Linux, and file opens on Linux.
+- It is not a virtual machine: kernel bugs are out of scope. Windows and Intel Macs have no packages.
+
 ## Start
 
 - [Getting started](https://hupe1980.github.io/procage/docs/getting-started/): Sandbox a child process in Rust with procage: add the crate, cage a first command on macOS or Linux, bind per-spawn paths and read refusal errors.
@@ -22,7 +31,7 @@ Install: `cargo add procage` (Rust), `pip install procage` (Python 3.11+), `npm 
 ## Guides
 
 - [Fitting a policy to the host](https://hupe1980.github.io/procage/docs/fitting/): Cage::fit: when a host cannot enforce part of a sandbox policy, relax only the parts you name and get each relaxation back with what would lift it.
-- [Violations](https://hupe1980.github.io/procage/docs/violations/): See what the sandbox denied a child process and why: every Seatbelt denial on macOS, every refused system call on Linux, and the narrowest grant to fix it.
+- [Violations](https://hupe1980.github.io/procage/docs/violations/): See what the sandbox denied a child process and why: every Seatbelt denial on macOS, refused files and system calls on Linux, and the narrowest grant to fix it.
 - [Explain and diff](https://hupe1980.github.io/procage/docs/explain/): Cage::explain says which rule allows or denies reading, writing or executing a path and the narrowest fix; explain::diff lists what a policy change allows.
 - [Receipts](https://hupe1980.github.io/procage/docs/receipts/): Receipts record how each sandboxed run was caged: policy digest, preset, backend and tier, OS build, accepted approximations, violations and exit status.
 - [Audits](https://hupe1980.github.io/procage/docs/audits/): procage refuses a spawn while a protected file has a hard link elsewhere; the opt-in handoff audit lists trust-handoff files and git directories a run left.

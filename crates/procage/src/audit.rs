@@ -188,6 +188,39 @@ const SKIPPED: &[&str] = &[
     "Library/Safari",
 ];
 
+/// Finds names that do not exist with one `lstat` per directory on the way.
+/// Most class entries are such names, and resolving each costs far more.
+#[derive(Default)]
+pub(crate) struct Missing(std::collections::HashMap<PathBuf, bool>);
+
+impl Missing {
+    /// Whether `name` below `dir`, which is resolved, does not exist and no
+    /// link is on the way to it: it is then its own real path. `false` also
+    /// where that cannot be told.
+    pub(crate) fn is(&mut self, dir: &Path, name: &str) -> bool {
+        let mut path = dir.to_path_buf();
+        for component in Path::new(name).components() {
+            path.push(component);
+            let there = match self.0.get(&path) {
+                Some(there) => *there,
+                None => {
+                    let there = match std::fs::symlink_metadata(&path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Ok(m) if !m.file_type().is_symlink() => true,
+                        _ => return false,
+                    };
+                    self.0.insert(path.clone(), there);
+                    there
+                }
+            };
+            if !there {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// The class paths to examine: each entry of `rels` in every home, except
 /// [`SKIPPED`], and `system`, whether or not they exist yet.
 pub(crate) fn class_paths(
@@ -196,17 +229,23 @@ pub(crate) fn class_paths(
     system: &[PathBuf],
     hidden: bool,
 ) -> Vec<(PathBuf, bool)> {
-    let mut out: Vec<PathBuf> = homes
-        .iter()
-        .flat_map(|h| {
-            rels.iter()
-                .filter(|r| !SKIPPED.iter().any(|s| r.starts_with(s)))
-                .map(move |r| h.join(r))
-        })
-        .chain(system.iter().cloned())
-        // Where a link leads: the walk itself follows none.
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-        .collect();
+    let mut missing = Missing::default();
+    // Where a link leads: the walk itself follows none.
+    let real = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let mut out: Vec<PathBuf> = system.iter().cloned().map(real).collect();
+    for home in homes {
+        for rel in rels {
+            if SKIPPED.iter().any(|s| rel.starts_with(s)) {
+                continue;
+            }
+            let path = home.join(rel);
+            out.push(if missing.is(home, rel) {
+                path
+            } else {
+                real(path)
+            });
+        }
+    }
     out.sort();
     out.dedup();
     out.into_iter().map(|p| (p, hidden)).collect()
@@ -1163,6 +1202,30 @@ mod tests {
         .exempting(vec![d.join("ws/.git/objects")]);
         assert_eq!(links(&hidden, 100).findings.len(), 2);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_name_is_missing_only_without_a_link_on_the_way() {
+        let d = scratch("missing");
+        std::fs::create_dir_all(d.join("real/in")).unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        std::os::unix::fs::symlink(d.join("nowhere"), d.join("dangling")).unwrap();
+        std::fs::write(d.join("file"), "").unwrap();
+        let mut missing = Missing::default();
+        for (name, expected) in [
+            ("none", true),
+            ("none/below", true),
+            ("real/none", true),
+            ("real/in", false),
+            ("link", false),
+            ("link/none", false),
+            ("dangling", false),
+            ("file/below", false),
+        ] {
+            // The second answer comes from what the first one noted.
+            assert_eq!(missing.is(&d, name), expected, "{name}");
+            assert_eq!(missing.is(&d, name), expected, "{name}, again");
+        }
     }
 
     #[test]

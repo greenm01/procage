@@ -89,11 +89,9 @@ option and exit code: [Command line](https://hupe1980.github.io/procage/docs/cli
 - 🧩 **One typed policy, lowered per OS.** Anything a host cannot enforce is
   a named capability gap, never a weaker rule. `Cage::fit` relaxes only what
   you name and says what would lift each relaxation.
-- 🔒 **A hard-deny tier in every policy.** Secrets, git's hooks and control
-  files (no `.git` the child could point elsewhere), hook managers' scripts,
-  agent, editor and dev-container configuration that starts programs, shell
-  startup files, launch agents and container engines are denied last,
-  waivable only by name.
+- 🔒 **A hard-deny tier in every policy.** Secrets, git hooks, agent and
+  editor configuration that starts programs, shell startup files, launch
+  agents and container engines are denied last, waivable only by name.
 - 🧹 **Hygiene and lifetime.** Inherited descriptors are closed,
   secret-looking variables dropped, and every process a run started is
   killed when it ends, double-forked daemons included (on Linux tier T1,
@@ -110,14 +108,13 @@ option and exit code: [Command line](https://hupe1980.github.io/procage/docs/cli
   rule denied it, files included, on macOS and Linux. `procage::suggest`
   turns a denial into the narrowest change that would allow it on the next
   spawn, marking those that lift a protection.
-- 🙋 **Ask while it runs.** Your code can answer a connect to a host outside
-  the allowlist and, on Linux, an open the policy does not grant, while the
-  command waits.
+- 🙋 **Ask while it runs.** Your code can approve a host outside the
+  allowlist (`with_proxy_decider`) and, on Linux, a file the policy does not
+  grant (`with_path_decider`), while the command waits.
 - 🌐 **Egress through an allowlist.** `Network::Proxy(allowlist)`: a run
   reaches the hosts the policy names through a proxy of its own, and nothing
   else. On Linux tier T1 this includes programs that ignore the proxy
-  variables. Your code can approve other hosts at run time
-  (`with_proxy_decider`).
+  variables.
 - ⚡ **One API, every OS; async too.** `Cage`, `Child` and their errors
   are the same on macOS and Linux, and errors say what to do. With the
   `tokio` feature, `Cage::spawn_async` returns an awaitable child.
@@ -148,11 +145,11 @@ kernel facts and all suites on each of these runners.
 
 | Runner | Release | Arch | Tier | Measured |
 |---|---|---|---|---|
-| `macos-26` | macOS 26.7.3 (25G342) | arm64 | — | 2026-12-21 |
-| `xcode-27` | macOS 27.0.1 (26A434) | arm64 | — | 2026-12-21 |
-| `ubuntu-24.04` | Ubuntu 24.04.5, Linux 7.0.0-1020-azure | x86_64 | T2 as shipped, T1 with the sysctl | 2026-12-21 |
-| `ubuntu-24.04-arm` | Ubuntu 24.04.5, Linux 7.0.0-1020-azure | aarch64 | T2 as shipped, T1 with the sysctl | 2026-12-21 |
-| `ubuntu-26.04` | Ubuntu 26.04.1, Linux 7.0.0-1024-azure | x86_64 | T2 as shipped, T1 with the sysctl | 2026-12-21 |
+| `macos-26` | macOS 26.7.3 (25G342) | arm64 | — | 2026-12-27 |
+| `xcode-27` | macOS 27.0.1 (26A434) | arm64 | — | 2026-12-27 |
+| `ubuntu-24.04` | Ubuntu 24.04.5, Linux 7.0.0-1020-azure | x86_64 | T2 as shipped, T1 with the sysctl | 2026-12-27 |
+| `ubuntu-24.04-arm` | Ubuntu 24.04.5, Linux 7.0.0-1020-azure | aarch64 | T2 as shipped, T1 with the sysctl | 2026-12-27 |
+| `ubuntu-26.04` | Ubuntu 26.04.1, Linux 7.0.0-1024-azure | x86_64 | T2 as shipped, T1 with the sysctl | 2026-12-27 |
 
 T1 needs `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, the
 setting Ubuntu documents; the tests run as an ordinary user. CI also boots
@@ -160,14 +157,18 @@ mainline kernels 5.15 to 7.3 (Landlock ABI 1 to 11). Untested: macOS 15
 and earlier (on 15.8.2 the developer tools fail under the base),
 Intel Macs.
 
-**Known limits:** no private `/proc` on Linux, and no PID namespace on
-tier T2; loopback networking on Linux is TCP only; loopback and proxy-only
-networking on tier T2 need `pidfd_getfd`, which Docker's default seccomp
-profile allows only with `--cap-add SYS_PTRACE` (without it the cage is a
-typed gap saying so); a memory limit for a whole run needs a cgroup
-delegated to you, and macOS enforces no memory limit; Landlock's network
-denials are not reported, allows on a case-sensitive macOS volume
-are refused, and Linux case-folding directories are untested.
+**Known limits**
+
+- Linux: no private `/proc`; globs and protected names cover what exists
+  when the run starts; loopback networking is TCP only; Landlock's network
+  denials are not reported.
+- Linux tier T2: no PID namespace, and no protected path inside a writable
+  tree. Loopback and proxy-only networking need `pidfd_getfd`: in Docker,
+  `--cap-add SYS_PTRACE`.
+- macOS: no memory limits; allow rules on a case-sensitive volume are
+  refused.
+
+What a host cannot enforce is a typed gap that says so, never a weaker run.
 
 ## ⏱️ Performance
 

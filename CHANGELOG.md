@@ -6,128 +6,121 @@ All notable changes to procage are listed here. The format follows
 
 ## [Unreleased]
 
-**Security fixes for macOS and Linux: update.**
+## [0.17.0] - 2026-12-27
+
+**Security fixes for macOS and Linux: update.** Globs, refused files and
+approving an open now work on Linux. Breaking: see Changed and Removed.
 
 ### Added
 
+- **Globs on Linux**, on both tiers. A glob is looked up when a run starts:
+  read, write, exec and hide rules cover what it matches then, protect rules
+  too on tier T1 (on T2, hide only in trees the run does not write). Accept it
+  with `accept_spawn_snapshot`, or `fs-glob`, `fs-protect` and `fs-hide` by
+  name. `/work/**` means the subtree and needs no acceptance.
 - **Refused files are reported on Linux** with `with_file_violations`
-  (`file_violations`, `fileViolations`; `procage run` has it on): path, rule
-  and process, on both tiers, without privileges. `suggest` works there too.
-  It costs some 5 µs for each file a run opens. Where the caller cannot
-  supervise its children, the record covers system calls only and says so.
+  (`file_violations`, `fileViolations`; on in `procage run`): path, rule and
+  process, on both tiers, without privileges. `suggest` works there too. Costs
+  some 5 µs for each file a run opens. Where the caller cannot supervise its
+  children, the record covers system calls only and says so.
 - **A path decider (Linux)**: `with_path_decider`, `decide_path`,
   `decidePath`. Your code answers an open the policy does not grant while the
-  program waits; a yes hands that one file to the running command. What a rule
-  or a hard-deny class denies is never asked about.
-- `Explainer::decide`: an answer without its remedy, for many questions.
-- **Globs on Linux.** Every rule on a glob was refused there. Now a glob is
-  looked up when a run starts, on both tiers: read, write and exec rules cover
-  the files it matches then, and protect and hide rules what they match (on
-  tier T2 only hide, in trees the run does not write). Accept it with
-  `accept_spawn_snapshot`, or `fs-glob`, `fs-protect` and `fs-hide` by name.
-  A directory and `/**` (`/work/**`) means the subtree and needs no acceptance.
-- **Agents' worktrees are workspaces.** A checkout in `.claude/worktrees`,
+  program waits; a yes hands over that one file. What a rule or a hard-deny
+  class denies is never asked about.
+- **Agents' worktrees are workspaces**: a checkout in `.claude/worktrees`,
   `.codex/worktrees` or `.cursor/worktrees` can be made writable without
   waiving `trust-handoff`; the protected names inside it stay denied.
-- **The walk limit and link exemptions, outside Rust too**: `walk_limit` and
-  `link_exempt` in Python, `walkLimit` and `linkExempt` in Node.js,
-  `--walk-limit` and `--link-exempt` on the command line. The errors that
-  need them name them so.
-- Python: `run` raises `TimeoutExpired` (a `TimeoutError`) whose `result` holds
-  the output until then; `decide` may be an `async def`; `output_limit`,
+- The walk limit and link exemptions outside Rust: `walk_limit` and
+  `link_exempt` (Python), `walkLimit` and `linkExempt` (Node.js),
+  `--walk-limit` and `--link-exempt`.
+- Python: `TimeoutExpired` (a `TimeoutError`) with the output until then in
+  `result`; `decide` may be an `async def`; `output_limit` and
   `Completed.truncated`. Node.js: `outputLimit`, `truncated`, and a receipt
   after a timeout.
 - `Cage::output` and `Child::output` collect what a program writes to a
-  terminal of its own (`Tty::NewPty`); before, they lost it or hung.
+  terminal of its own (`Tty::NewPty`).
 - `SpawnError::Program` names the program that could not be started;
   `SpawnError::Workdir` also covers the command's own directory.
 - A policy diff reports changed `network`, `workdir` and `accept` settings.
-- `Glob::matches`, `matches_folded`, `overlaps`, `root`, `subpath`, `under`
-  and `escape`, and a walk over a tree with `start` and `enter`; `FromStr` for
-  `Glob` and `AbsPath`; `ClassPaths::named`.
+- `Explainer::decide`; `Glob::matches`, `matches_folded`, `overlaps`, `root`,
+  `subpath`, `under`, `escape`, `start` and `enter`; `FromStr` for `Glob` and
+  `AbsPath`; `ClassPaths::named`.
 
 ### Security
 
-- **macOS: `Network::Loopback` is an approximation (`net-loopback`), refused
-  until accepted.** Seatbelt lets a listener bind every address of the machine
-  and does not say who connects, so other machines could reach a caged server
-  at the allowed ports while the run said "enforced as written". Linux is
-  exact, as before.
-- **macOS: a protected path could be created by a rename.** Where a protected
-  path, or a name such as `.cargo/config.toml`, did not exist yet, a program
-  could prepare its directory elsewhere and rename it into place. An existing
-  one could be moved away with its directory.
+- **macOS: a server under `Network::Loopback` could be reached by other
+  machines**, while the run said "enforced as written": Seatbelt lets a
+  listener bind every address. It is now the approximation `net-loopback`,
+  refused until accepted. Linux is exact.
+- **macOS: a protected path that did not exist yet could be created by a
+  rename**, and an existing one moved away with its directory.
 - **macOS: a directory rename carried files out of a protect or hide glob**,
-  so that a hidden `.env` became readable in another writable tree.
-- **macOS: a hidden Unix socket could be connected to** with
-  `Network::All`.
-- **macOS: class entries kept behind a link** (`~/.ssh` in a dotfiles
-  directory), or in a home outside `/Users`, were not denied.
-- **Linux tier T1: relative paths passed beneath a mask.** With a working
-  directory inside a protected or hidden directory, a program reached the
-  files by a relative path.
+  so a hidden `.env` became readable in another writable tree.
+- **macOS: a hidden Unix socket could be connected to** with `Network::All`.
+- **macOS: class entries behind a link** (`~/.ssh` in a dotfiles directory),
+  or in a home outside `/Users`, were not denied.
+- **Linux tier T1: relative paths passed beneath a mask** when the working
+  directory was inside a protected or hidden directory.
 - **Linux tier T1: a mask was gone once the host replaced the file** (an
   editor's save, `git config`). It is put back at once, or the run ends.
 - **Linux tier T1: a protected path could be made anew** by renaming the
-  directory above it, a hidden link hid the link only, a mount below a
-  protected directory stayed writable, and a directory closed to the set-up
+  directory above it; a hidden link hid the link only; a mount below a
+  protected directory stayed writable; a directory the set-up could not search
   (mode 000) was taken for empty.
-- **Linux: a rule's path was looked up again at each spawn**, so a link planted
-  after the cage was made widened the rule. The spawn fails now.
-- **Linux: `prlimit` on the user's other processes** could end them, and
-  below Landlock ABI 9 a datagram socket pair reached Unix sockets that the
-  policy refused.
-- **Linux: a caged command could change the mode, times and attributes of any
-  file you own** (`chmod 777 ~`, `touch`), which Landlock has no right for. On
-  tier T1 everything outside the writable trees is now read-only; a write there
-  fails with "Read-only file system", and a file cannot be renamed from one
-  writable tree into another (`EXDEV`). Tier T2 cannot prevent it, and the
-  threat model says so (R-45).
-- **A caged command could abort its caller** by nesting directories in its
-  private temporary directory: the clean-up overflowed the stack (Linux, and
-  most easily under Node.js), or took minutes (macOS).
+- **Linux: a link planted after the cage was made widened a rule.** The spawn
+  fails now.
+- **Linux: `prlimit` could end the user's other processes**, and below
+  Landlock ABI 9 a datagram socket pair reached Unix sockets the policy
+  refused.
+- **Linux: a command could change the mode, times and attributes of any file
+  you own** (`chmod 777 ~`). On tier T1 everything outside the writable trees
+  is now read-only. Tier T2 cannot prevent it (R-45 in the threat model).
+- **A command could abort its caller** (Linux) or stall it for minutes (macOS)
+  by nesting directories in its private temporary directory.
 - **More login files are secrets**: those of Azure, npm, Cargo, RubyGems,
   Terraform, Postgres, Podman and Git, and of Claude Code, Codex and opencode.
-  To cage an agent itself rather than its commands, waive `secrets` or give it
-  its credentials another way.
+  To cage an agent itself, waive `secrets` or pass its credentials another way.
 - Docker Desktop's socket in the home directory counts as an engine socket
   (Linux), and Azure's wire server address is not public to the proxy.
-- The proxy held a connection slot for good when the refusal callback
-  panicked or a client sent its request a byte at a time, and passed proxy
-  headers and requests with a bare CR or LF on.
-- The handoff audit missed files written through a grant, a rule for one
-  file or a glob, git directories with a lower-case `head`, and names in
-  letters some volumes fold. The link check missed hidden files that differ
-  from their pattern in case.
+- The proxy lost a connection slot for good when the refusal callback panicked
+  or a client sent its request a byte at a time, and it forwarded proxy headers
+  and requests with a bare CR or LF.
+- The handoff audit missed files written through a grant, a rule for one file
+  or a glob, and git directories with a lower-case `head`; the link check
+  missed hidden files that differ from their pattern in case.
 
 ### Changed
 
-- **The walk limit is 1,000,000 entries** (was 200,000), and on Linux the walk
-  is three times faster (17 ms instead of 52 for 100,000 entries). The link
-  check of a glob there reads only the files that match.
-- Python and Node.js: collecting a run ends it with its command, as in Rust. A
-  process left in the background no longer holds the output past `timeout`.
-- Node.js: a run nobody holds any more ends when it is collected, as
-  documented.
-- `procage run` honours `nohup`, and a missing `-C` directory is 125, not 127.
+- **Linux tier T1**: a write outside the writable trees fails with "Read-only
+  file system" instead of "Permission denied", and a file cannot be renamed
+  from one writable tree into another (`EXDEV`; `mv` copies). A directory
+  between a writable tree and a masked home or system path cannot be moved. A
+  spawn costs some 0.2 ms more.
+- **The walk limit is 1,000,000 entries** (was 200,000), and the Linux walk is
+  three times faster (100,000 entries: 52 → 17 ms).
+- Python and Node.js: a run ends with its command, as in Rust; a process left
+  in the background no longer holds the output past `timeout`. Node.js: a run
+  that is garbage-collected ends.
+- `procage run` honours `nohup`, and a missing `-C` directory exits 125, not
+  127.
 - The policy schema refuses what the reader refuses in globs and grants.
-- A rule on a glob counts as reaching a hard-deny class only where the two can
-  match one path (Linux); before, any glob did.
 - macOS: a glob whose directory leads through a link to a path that is not
-  UTF-8 is refused (`CageError::Path`); before, it silently matched nothing.
-- Linux: moving a directory that lies between a writable tree and a masked
-  home or system path fails.
-- Linux: above 256 connects waiting for a supervised run's answer, further
-  ones fail with `EAGAIN`.
+  UTF-8 is refused (`CageError::Path`) instead of matching nothing.
+- Linux: more than 256 connects waiting for a supervised run's answer fail
+  with `EAGAIN`.
+
+### Removed
+
+- `explain::Decider::Unhandled`: under `Exec::Any` on Linux the read rule
+  decides whether a file may be executed.
 
 ### Fixed
 
-- Linux: `explain` said a file may be executed under `Exec::Any` that the
-  policy does not let the run read; the kernel refuses it. The read rule
-  decides now, and `Decider::Unhandled` is gone. Questions about
-  directories are answered for listing and for making a file in them.
-- A refusal of the egress proxy could be missing from a record that said it was
-  complete: the client got its answer first and could end the run.
+- Linux: `explain` said a file the run may not read may be executed under
+  `Exec::Any`. Questions about directories are answered for listing and for
+  making a file in them.
+- A refusal of the egress proxy could be missing from a record that said it
+  was complete.
 - `wait_timeout(Duration::MAX)` panicked, as did endless or undefined timeouts
   in Python and Node.js.
 - Python: `communicate` lost the output read before a `TimeoutError`;
@@ -135,7 +128,7 @@ All notable changes to procage are listed here. The format follows
 - Node.js: destroying a blocked `stdin` blocked the event loop.
 - Python and Node.js offered relaxations for gaps they do not answer.
 - macOS: `cd "$TMPDIR"` and `ls -la` there failed in the run's temporary
-  directory (`/bin/sh` looks at every directory above).
+  directory.
 - The proxy's 403 did not reach a client that was still sending.
 
 ## [0.16.0] - 2026-12-23
@@ -1034,7 +1027,8 @@ shims). Every replacement is listed under Changed and Removed.
 
 Name reservation; no code.
 
-[Unreleased]: https://github.com/hupe1980/procage/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/hupe1980/procage/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/hupe1980/procage/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/procage/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/procage/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/hupe1980/procage/compare/v0.13.0...v0.14.0

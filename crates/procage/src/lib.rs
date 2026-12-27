@@ -338,23 +338,14 @@ pub mod macos {
 /// seccomp and `no_new_privs` hold. If any step fails, the target never runs
 /// and the error names the step.
 ///
-/// **Kernels.** Both tiers need Landlock, from ABI 1 (Linux 5.13). Each
-/// newer ABI makes more of a policy exact; what an older one cannot express
-/// is a capability gap or, where noted, a stricter rule:
-///
-/// | ABI | Linux | For example | What changes below it |
-/// |---|---|---|---|
-/// | 1 | 5.13 | Ubuntu 22.04 (5.15) | No sandbox below. |
-/// | 3 | 6.2 | Ubuntu 22.04 HWE, 23.10 (6.5) | Landlock cannot deny truncation: procage refuses `truncate(2)` by path and `open` with `O_TRUNC` without write access everywhere, also inside writable paths (truncate through a descriptor opened for writing instead), and `openat2` fails with `ENOSYS`. Debian 12 (6.1) is at ABI 2. |
-/// | 4 | 6.7 | Ubuntu 24.04 (6.8) | No TCP rules: with the network off, seccomp still refuses IP sockets, but a TCP socket the caller hands over can connect. |
-/// | 6 | 6.12 | Debian 13, RHEL 10 | No signal scope: for `Signals::SelfAndChildren` tier T1 relies on the run's PID namespace, and on T2 the run's seccomp supervisor checks every signal and sends those to the run's own processes itself (neither with `Cage::exec`; on T2 a gap where `pidfd_getfd` is refused). A harness that needs signals there may choose `Signals::SameUser` (every process of the same user) and tell its user. Abstract Unix sockets are not scoped. |
-/// | 9 | 7.1 | | No Unix-socket rules: `ipc.unix_sockets` is a gap on T2 and an approximation on T1. |
-/// | 10 | 7.2 | | No UDP rules: with the network off, a UDP socket the caller hands over can send. |
-///
-/// procage uses the rights up to ABI [`BACKEND_MAX_ABI`](linux::BACKEND_MAX_ABI).
-/// Distributions backport Landlock (RHEL 9.6 has ABI 5), so
-/// [`probe`](linux::probe()) asks the kernel rather than reading its
-/// version, and [`CageOptionsExt::with_landlock_abi`](linux::CageOptionsExt::with_landlock_abi)
+/// **Kernels.** Both tiers need Landlock ABI 1 (Linux 5.13) or later. Each
+/// newer ABI, up to [`BACKEND_MAX_ABI`](linux::BACKEND_MAX_ABI), makes more
+/// of a policy exact; what an older one cannot express is a capability gap
+/// or a stricter rule
+/// ([table](https://hupe1980.github.io/procage/docs/linux/#landlock-abis)).
+/// Distributions backport Landlock, so [`probe`](linux::probe()) asks the
+/// kernel rather than reading its version, and
+/// [`CageOptionsExt::with_landlock_abi`](linux::CageOptionsExt::with_landlock_abi)
 /// lowers and enforces a policy as on an older kernel.
 ///
 /// **Hard-deny classes, hidden paths and sockets.** The data-driven classes
@@ -375,17 +366,7 @@ pub mod macos {
 /// ending the run, or the caller's death, ends every process in it, so
 /// `Lifetime::Run` refuses no `setsid` there.
 ///
-/// **Limits:** no private `/proc`, and on T2 no PID namespace; on T2 with
-/// `Lifetime::Tree`, a descendant that double-forks and starts its own
-/// session outlives the run; `Network::Loopback` (both tiers), and on T2
-/// `Network::Proxy` and signal scoping below Landlock ABI 6, need the run's
-/// seccomp supervisor, which takes the child's descriptors with
-/// `pidfd_getfd` (a gap where a seccomp profile refuses it, such as
-/// Docker's default without `CAP_SYS_PTRACE`), and
-/// loopback is TCP only; on T2, Unix-socket restrictions
-/// need Landlock ABI 9, and protect (and hide inside a writable tree) are
-/// gaps; a glob covers what it matches when the run starts, on both tiers;
-/// the probe is cached per process.
+/// **Limits:** <https://hupe1980.github.io/procage/docs/linux/#limits>.
 #[cfg(target_os = "linux")]
 pub mod linux {
     #[doc(hidden)]

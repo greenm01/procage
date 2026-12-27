@@ -120,6 +120,8 @@ with cage.spawn(["/bin/sh", "-i"]) as run:
 `run.pty` is a file object on the controller (`fileno()` works with
 `select`); the run has no pipes, and `procage.run` refuses such a cage.
 
+## When the host cannot enforce a policy
+
 When the host cannot enforce part of a policy, `Cage` raises
 `CapabilityGapError`, and its message names the option that would accept
 each gap, for example on Linux:
@@ -131,7 +133,7 @@ exec-program: Cage(..., allow=["exec-program"]) accepts it
 ```
 
 Nothing is accepted unless you pass it or the policy names it
-(`Policy.accept`). Presets version 4 accept `grant-tmpdir`, so
+(`Policy.accept`). Presets accept `grant-tmpdir`, so
 `agent_readonly` needs no option on any OS or tier.
 
 ## asyncio

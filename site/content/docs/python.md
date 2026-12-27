@@ -33,7 +33,7 @@ print(done.returncode, done.stdout, done.violations)
 
 - `Policy.preset(name, workspace=None)`: `minimal`, `agent_readonly`, `agent_workspace`, `build`; every preset but `minimal` needs an absolute workspace. See [presets](@/docs/presets.md).
 - `Policy.from_json(text)` and `policy.to_json()`: the [policy format](@/docs/policies.md#a-data-format); unknown fields are refused.
-- `policy.with_proxy(hosts)`: the policy with its network through the run's own [proxy](@/docs/proxy.md) to `hosts` only (`crates.io`, `*.npmjs.org`, `host:port`, addresses and ranges). Only a policy whose network is off takes it; any other raises `PolicyError` naming it. The child finds the proxy in `HTTP_PROXY` and `HTTPS_PROXY`; a refused request is a violation of kind `connect`, `denied_by` `allowlist`. Linux tier T2 reports the proxy as a capability gap.
+- `policy.with_proxy(hosts)`: the policy with its network through the run's own [proxy](@/docs/proxy.md) to `hosts` only (`crates.io`, `*.npmjs.org`, `host:port`, addresses and ranges). Only a policy whose network is off takes it; any other raises `PolicyError` naming it. The child finds the proxy in `HTTP_PROXY` and `HTTPS_PROXY`; a refused request is a violation of kind `connect`, `denied_by` `allowlist`. On Linux tier T2 it needs `pidfd_getfd` (in Docker, `--cap-add SYS_PTRACE`), else it is a capability gap.
 - `policy.with_new_pty()`: each run gets a terminal of its own (`policy.new_pty`).
 - `a.diff(b, targets=None, accept_spawn_snapshot=False, allow=[])`: what `b`'s plans allow or deny that `a`'s do not, per target (`macos`, `linux-t1`, `linux-t2`; this host's by default), as `{"entries": [...], "settings": [...]}`.
 

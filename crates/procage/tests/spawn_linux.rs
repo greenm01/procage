@@ -200,6 +200,14 @@ fn op(spec: &str) -> String {
             std::thread::sleep(Duration::from_millis(arg.parse().unwrap()));
             Ok(())
         }
+        // Until the file is there, at most five seconds.
+        "await" => {
+            let start = Instant::now();
+            while std::fs::metadata(arg).is_err() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
         "write" => std::fs::write(arg, "x"),
         "append" => std::fs::OpenOptions::new().append(true).open(arg).map(drop),
         "mkdir" => std::fs::create_dir(arg),
@@ -1794,10 +1802,9 @@ fn t2_hide_is_piecewise() {
     let cage = Cage::with_options(&p, &t2_snapshot()).unwrap();
     let d = r.display();
     let action = format!(
-        "read:{d}/file;read:{d}/sub/x;read:{d}/h/f;read:{d}/link/f;list:{d}/h;sleep:300;read:{d}/later"
+        "read:{d}/file;read:{d}/sub/x;read:{d}/h/f;read:{d}/link/f;list:{d}/h;await:{d}/later;read:{d}/later"
     );
     let child = cage.spawn(&mut child_command(&action)).unwrap();
-    std::thread::sleep(Duration::from_millis(100));
     std::fs::write(r.join("later"), "new").unwrap();
     let first = result(&finish(child, Duration::from_secs(10)));
     assert_eq!(

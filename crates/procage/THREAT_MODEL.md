@@ -2,12 +2,11 @@
 
 This document defines what procage is meant to defend against, what it
 trusts and where it stops. It also lists every known escape class with its
-status. The same text is published in the repository
-and in the crate documentation.
+status. The same text is in the repository and in the crate documentation.
 
 ## Release status
 
-This describes procage 0.16.0. The list below states what it does not
+This describes procage 0.17.0. The list below states what it does not
 contain; the catalog states the evidence for every escape class.
 
 Seatbelt is the macOS kernel sandbox. On Linux, Landlock controls files and
@@ -227,17 +226,16 @@ Each row is one way a caged process could escape or leak. The fields are:
   variants or platforms and the rest are listed under
   [Open variants](#open-variants). `retired` marks a class that no longer
   applies.
-- **Evidence**: canaries of procage's escape suite: tests that spawn a
-  caged child on a real kernel, attempt the escape and assert the refusal,
-  next to a control showing the same operation succeeds where the policy
-  allows it. They ran on macOS 26.6.2 (25G83, arm64) and Linux
-  7.0.14-linuxkit (aarch64, Landlock ABI 8) in containers for tier T1 and
-  tier T2. On Linux, a class that a tier cannot enforce is refused before
-  any child runs, which the canary asserts for that tier.
+- **Evidence**: canaries of procage's escape suite: tests that spawn a caged
+  child on a real kernel, attempt the escape and assert the refusal, next to
+  a control showing the same operation succeeds where the policy allows it.
+  CI runs them on every push, on each release and tier the README lists and
+  on mainline kernels from Landlock ABI 1 to 11. On Linux, a class that a
+  tier cannot enforce is refused before any child runs, which the canary
+  asserts for that tier.
 - **Observed on**: kernel facts from procage's kernel-facts suite that
-  observe the underlying OS behaviour. They were recorded on macOS 26.6.2
-  (25G83) and Linux 7.0.14-linuxkit on 2026-10-29. An observation shows how
-  the OS behaves; it does not make a class mitigated.
+  observe the underlying OS behaviour, on the same CI lanes. An observation
+  shows how the OS behaves; it does not make a class mitigated.
 
 Ids are stable and never reused or renumbered. They share one numbering with
 procage's other design risks (private-interface removal, profile limits,
@@ -338,8 +336,9 @@ why the numbering has gaps.
   `.config` in a workspace can be moved, as packages ship them, and take
   `.github/hooks` or `.config/lefthook.yml` along. The handoff audit lists
   what arrived. On Linux a protect or hide glob covers what it matches when
-  the run starts: a file the run itself creates later is not kept from it. On Linux the directories around a name the class has in any
-  directory (`.vscode`) can be moved with it.
+  the run starts: a file the run itself creates later is not kept from it,
+  and the directories around a name the class has in any directory
+  (`.vscode`) can be moved with it.
 - **R-07** On macOS a trust-handoff name that is a link is followed to its
   target in the homes and at the top of the writable trees, not deeper.
 - **R-41** Between the host's replacement of a covered file and the new

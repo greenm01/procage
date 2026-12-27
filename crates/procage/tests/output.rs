@@ -137,9 +137,9 @@ fn a_deadline_ends_the_whole_run() {
     let cage = cage(&readonly(&ws), &options());
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "sleep 4171 & wait"]).stdout(Stdio::piped());
-    let start = Instant::now();
     let child = cage.spawn(&mut cmd).unwrap();
     let grandchild = sleeper("4171");
+    let start = Instant::now();
     let out = child.output_timeout(Duration::from_millis(300)).unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(out.timed_out && !out.success());

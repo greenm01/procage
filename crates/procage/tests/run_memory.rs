@@ -311,8 +311,14 @@ fn the_run_cannot_lift_or_leave_its_limit() {
             drop(stdin);
             let out = run.output().unwrap();
             let shown = text(&out);
+            // On T1 the cgroup file system is mounted read-only.
+            let refused = if tier == Tier::T1 {
+                "ROLE write Err(ReadOnlyFilesystem)"
+            } else {
+                "ROLE write Err(PermissionDenied)"
+            };
             assert_eq!(
-                shown.matches("ROLE write Err(PermissionDenied)").count(),
+                shown.matches(refused).count(),
                 4,
                 "{tier}, waived {waived}: {shown}"
             );

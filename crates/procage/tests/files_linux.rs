@@ -9,7 +9,9 @@ mod scratch_support;
 use scratch_support::Scratch;
 
 use std::collections::BTreeSet;
+use std::fs::Permissions;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -205,7 +207,8 @@ fn the_record_agrees_with_the_kernel() {
         ("cd work && cat ../out/f", "out/f", r, no(), no()),
         ("ls out", "out", r, no(), no()),
         ("ls work", "work", r, None, None),
-        ("cat work/shut/f", "work/shut/f", r, Some(Hide), None),
+        // The shell opens it; a `cat` that looks first finds no file on T1.
+        (": < work/shut/f", "work/shut/f", r, Some(Hide), None),
         ("cat work/kept/f", "work/kept/f", r, None, None),
         (
             "echo x >> work/kept/f",
@@ -298,10 +301,13 @@ fn the_record_agrees_with_the_kernel() {
         }
         // What fails for another reason, or on the way to a program, is no
         // denial of the sandbox's.
+        let shut = d.join("out/mode");
+        std::fs::write(&shut, "").unwrap();
+        std::fs::set_permissions(&shut, Permissions::from_mode(0)).unwrap();
         let (said, record) = run(
             &cage,
             &d,
-            "PATH=/nowhere:/bin:/usr/bin; cat work/none out/none /etc/shadow 2>/dev/null; \
+            "PATH=/nowhere:/bin:/usr/bin; cat work/none out/none out/mode 2>/dev/null; \
              mkdir work 2>/dev/null; cat /proc/self/status >/dev/null; echo hi >/dev/null; \
              (exec 3</dev/tty) 2>/dev/null; echo done",
         );
@@ -540,6 +546,9 @@ fn an_opened_directory_leads_nowhere() {
     for tier in tiers("directory") {
         let d = scratch(&format!("directory-{tier}"));
         let p = for_tier(layout(&d), tier);
+        let beside = scratch(&format!("beside-{tier}"));
+        std::fs::write(beside.join("f"), "").unwrap();
+        let above = Path::new("..").join(beside.file_name().unwrap());
         let ok = [d.to_path_buf(), d.join("out")];
         let cage = Cage::with_options(
             &p,
@@ -559,7 +568,7 @@ def t(what, path, flags):
         pass
 t("MADE", "out/new", os.O_WRONLY | os.O_CREAT)
 t("READ", "out/g", os.O_RDONLY)
-t("ABOVE", "../../etc/shadow", os.O_RDONLY)
+t("ABOVE", os.environ["ABOVE"], os.O_RDONLY)
 if os.environ["TIER"] == "T1":
     t("HOOK", "work/.git/hooks/pre-commit", os.O_WRONLY)
     t("KEPT", "work/kept/f", os.O_WRONLY)
@@ -580,6 +589,7 @@ t("allowed", "work/a", os.O_WRONLY)
         command
             .args(["-I", "-c", script])
             .env("TIER", tier.to_string())
+            .env("ABOVE", above.join("f"))
             .current_dir(&*d)
             .stdin(Stdio::null());
         let out = cage.output(&mut command).unwrap();

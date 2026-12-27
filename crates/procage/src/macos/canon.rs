@@ -199,12 +199,16 @@ pub(crate) fn homes() -> Vec<PathBuf> {
 pub(crate) fn add_class_targets(policy: &mut Policy, homes: &[PathBuf]) {
     use procage_policy::{FsRule, HardDenyClass, presets};
     let mut found = Vec::new();
+    let mut missing = crate::audit::Missing::default();
+    // The patterns cover an entry that is where it is named (`named`).
     let mut add = |access, dir: &Path, name: &str, named: bool| {
+        if named && missing.is(dir, name) {
+            return;
+        }
         let spelled = dir.join(name);
         let Ok(path) = AbsPath::new(spelled.as_os_str().as_bytes()) else {
             return;
         };
-        // The patterns cover an entry that is where it is named.
         if let Ok(real) = resolve(&path)
             && !(named && real.as_bytes().eq_ignore_ascii_case(path.as_bytes()))
         {
