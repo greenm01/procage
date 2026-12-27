@@ -303,7 +303,7 @@ fn the_record_agrees_with_the_kernel() {
         // denial of the sandbox's.
         let shut = d.join("out/mode");
         std::fs::write(&shut, "").unwrap();
-        std::fs::set_permissions(&shut, Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, Permissions::from_mode(0o000)).unwrap();
         let (said, record) = run(
             &cage,
             &d,
