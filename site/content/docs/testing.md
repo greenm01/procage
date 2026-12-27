@@ -58,19 +58,19 @@ just bench         # the spawn benchmark (indicative)
 
 `just bench` spawns a no-op program 300 times per case and prints median, p90 and p99. Median overhead over a plain spawn, release build, on one Apple M4 Pro (Linux 7.0 aarch64 in Docker). Compare within a column:
 
-| Case | macOS 27.2, M4 Pro | Linux 7.0 T1 (Docker) | Linux 7.0 T2 (Docker) |
-|---|---|---|---|
-| cached cage | 1.31 ms | 1.02 ms | 0.32 ms |
-| cached cage, `Exec::Never` | 1.29 ms | 1.12 ms | 0.40 ms |
-| cached cage, link check off | 0.78 ms | 1.00 ms | 0.33 ms |
-| new policy per spawn | 9.13 ms (profile compiled) | 1.26 ms | 0.64 ms |
-| with violation reporting | 2.20 ms | 1.11 ms | 0.39 ms |
-| with a proxy | 1.66 ms | 1.10 ms | (not measured: needs `CAP_SYS_PTRACE`) |
-| `sandbox-exec -p` (same profile) | 8.23 ms | | |
+| Case | macOS 27.2, M4 Pro | Linux 7.0 T2 (Docker) |
+|---|---|---|
+| cached cage | 1.31 ms | 0.48 ms |
+| cached cage, `Exec::Never` | 1.29 ms | 0.61 ms |
+| cached cage, link check off | 0.78 ms | 0.42 ms |
+| new policy per spawn | 9.13 ms (profile compiled) | 1.05 ms |
+| with violation reporting | 2.20 ms | 0.74 ms |
+| with a proxy | 1.66 ms | (not measured: needs `CAP_SYS_PTRACE`) |
+| `sandbox-exec -p` (same profile) | 8.23 ms | |
 
 On macOS, ending a forking run takes 0.37 ms with an idle child and 0.85 ms with ten descendants. A process that makes one cage, runs one command and exits takes 12.5 ms, and 4.8 ms with a [profile cache](@/docs/macos.md#profile-cache).
 
-Tier T1 runs every spawn in a [PID namespace](@/docs/linux.md#pid-namespace), which costs about 0.2 ms (`Signals::SameUser` runs without one). A [memory limit for the run](@/docs/linux.md#memory-limit-for-the-run) adds 0.1 to 0.2 ms. A run's first proxied connection is answered within 0.1–0.2 ms. `Cage::explain` takes about 0.56 ms per question on macOS.
+Tier T1 adds about 1.3 ms with a cached cage, an estimate from a machine under other load. It runs every spawn in a [PID namespace](@/docs/linux.md#pid-namespace), which costs about 0.2 ms (`Signals::SameUser` runs without one). A [memory limit for the run](@/docs/linux.md#memory-limit-for-the-run) adds 0.1 to 0.2 ms. A run's first proxied connection is answered within 0.1–0.2 ms. `Cage::explain` takes about 0.56 ms per question on macOS.
 
 ## Where they have run
 

@@ -94,8 +94,9 @@ approving an open now work on Linux. Breaking: see Changed and Removed.
 - **Linux tier T1**: a write outside the writable trees fails with "Read-only
   file system" instead of "Permission denied", and a file cannot be renamed
   from one writable tree into another (`EXDEV`; `mv` copies). A directory
-  between a writable tree and a masked home or system path cannot be moved. A
-  spawn costs some 0.2 ms more.
+  between a writable tree and a masked home or system path cannot be moved.
+- Linux: a spawn costs more, 0.16 ms on tier T2 and an estimated 0.2 to 0.3 ms
+  on T1.
 - **The walk limit is 1,000,000 entries** (was 200,000), and the Linux walk is
   three times faster (100,000 entries: 52 → 17 ms).
 - Python and Node.js: a run ends with its command, as in Rust; a process left

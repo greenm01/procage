@@ -177,7 +177,7 @@ Median overhead of a caged spawn over a plain one (`just bench`):
 | Host | procage, cached cage | With a proxy | Comparison |
 |---|---|---|---|
 | Apple M4 Pro, macOS 27.2 | 1.3 ms | 1.7 ms | `sandbox-exec -p`: 8.2 ms |
-| Linux 7.0 aarch64 (Docker) | T1 1.0 ms, T2 0.32 ms | T1 1.1 ms | |
+| Linux 7.0 aarch64 (Docker) | T2 0.48 ms, T1 about 1.3 ms (estimate) | | |
 
 On macOS each policy is compiled once (about 8 ms), however many runs share
 it. A program that runs one command and exits can keep the compiled policy
