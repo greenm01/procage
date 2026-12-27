@@ -16,7 +16,7 @@ Arbitrary, adaptive code inside the caged child, **with the same user id as the 
 
 ## Assets
 
-- **Secrets:** SSH, cloud and registry credentials, tokens in the environment, the Keychain, browser profiles.
+- **Secrets:** SSH, cloud and registry credentials, AI tools' logins, tokens in the environment, the Keychain, browser profiles.
 - **Files** outside the paths the policy grants.
 - **The host session:** the terminal, the parent shell, the graphical session.
 - **Persistence locations:** launch agents, cron, login items, shell startup files, version-control hooks.

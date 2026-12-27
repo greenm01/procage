@@ -89,9 +89,10 @@ option and exit code: [Command line](https://hupe1980.github.io/procage/docs/cli
 - 🧩 **One typed policy, lowered per OS.** Anything a host cannot enforce is
   a named capability gap, never a weaker rule. `Cage::fit` relaxes only what
   you name and says what would lift each relaxation.
-- 🔒 **A hard-deny tier in every policy.** Secrets, git hooks, agent and
-  editor configuration that starts programs, shell startup files, launch
-  agents and container engines are denied last, waivable only by name.
+- 🔒 **A hard-deny tier in every policy.** SSH keys, cloud and AI-tool
+  logins, git hooks, agent and editor configuration that starts programs,
+  shell startup files, launch agents and container engines are denied last,
+  waivable only by name.
 - 🧹 **Hygiene and lifetime.** Inherited descriptors are closed,
   secret-looking variables dropped, and every process a run started is
   killed when it ends, double-forked daemons included (on Linux tier T1,

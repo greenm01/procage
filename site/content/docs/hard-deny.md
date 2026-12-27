@@ -47,13 +47,29 @@ On Linux, other processes' `/proc` entries are not a class: the base grants no `
 
 `secrets`, `trust-handoff` and `persistence` are lists of paths, case-folded on macOS:
 
-- **secrets**, in every home: `.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`, `.netrc`, `.npmrc`, `.pgpass`, `.git-credentials`, `.config/git/credentials`, `.pypirc`, `.gem/credentials`, `.docker/config.json`, `.config/containers/auth.json`, `.cargo/credentials.toml`, `.terraform.d/credentials.tfrc.json`, `.config/gcloud`, `.config/gh`, and the logins of Claude Code, Codex, opencode and Hugging Face (`.claude/.credentials.json`, `.claude.json`, which holds the keys given to MCP servers, `.codex/auth.json`, `.local/share/opencode/auth.json`, `mcp-auth.json`, `.cache/huggingface/token`, `stored_tokens`); on macOS also the Keychains, browser profiles, Cookies, Mail, Messages and Safari; on Linux also browser profiles, `.local/share/keyrings` and `.password-store`.
+- **secrets**, in every home: the files in the table below.
 - **trust-handoff**, in any directory: `.git/hooks`, `.git/config`, `.gitmodules`, `.gitconfig`, shell startup files (`.bashrc`, `.zshrc`, `.profile`, …), `.envrc`, `.npmrc`, `.cargo/config.toml`, editor and agent directories (`.vscode`, `.idea`, `.cursor`, `.claude`, `.codex`, `.mcp.json`) and the entries in the table below; in every home: `.cargo/bin`, `.local/bin`, `.ssh/config` and the home entries below. Objects, refs, the index, logs, `HEAD` and the working tree stay writable, and so do agents' worktrees (below).
 - **persistence**: `Library/LaunchAgents` and `Library/LaunchDaemons` in every home and system-wide, and login items (macOS); `.config/autostart`, systemd user units, `/etc/systemd/system`, `/etc/cron.d`, `/var/spool/cron` and `/etc/xdg/autostart` (Linux).
 
 On macOS homes are the directories under `/Users`; on Linux `/root`, every directory under `/home`, `$HOME`, and any you add with `procage::linux::CageOptionsExt::with_home`. The authoritative lists are the constants in `procage_policy::presets`.
 
 An entry that is a symbolic link (`~/.ssh` or `~/.zshrc` kept in a dotfiles directory) is denied where it leads. On macOS a trust-handoff name of the "any directory" list is followed in the homes and at the top of each writable tree, not deeper.
+
+### Secrets
+
+| Kind | Paths in every home |
+|---|---|
+| Keys | `.ssh`, `.gnupg` |
+| Cloud and clusters | `.aws`, `.azure`, `.config/gcloud`, `.kube`, `.terraform.d/credentials.tfrc.json` |
+| Git and GitHub | `.git-credentials`, `.config/git/credentials`, `.config/gh` |
+| Package registries | `.npmrc`, `.pypirc`, `.cargo/credentials`, `.cargo/credentials.toml`, `.gem/credentials` |
+| Container registries | `.docker/config.json`, `.config/containers/auth.json` |
+| AI tools | Claude Code: `.claude/.credentials.json`, `.claude.json` (holds MCP servers' keys); Codex: `.codex/auth.json`; opencode: `.local/share/opencode/auth.json`, `.local/share/opencode/mcp-auth.json`; Hugging Face: `.cache/huggingface/token`, `.cache/huggingface/stored_tokens` |
+| Other logins | `.netrc`, `.pgpass` |
+| macOS | Keychains, Cookies, Mail, Messages, and the profiles of Safari, Chrome, Edge, Brave and Firefox |
+| Linux | `.local/share/keyrings`, `.password-store`, and the profiles of Chrome, Chromium, Edge, Brave and Firefox |
+
+These are the tools' default places. If a variable such as `HF_HOME` moves a login elsewhere, add a hide rule for it. A caged tool that needs a login gets it in a variable set on the command (`HF_TOKEN`, for example), which the run can then read. To cage an agent itself, do the same or waive `secrets`.
 
 ### Agent worktrees
 

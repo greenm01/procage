@@ -474,8 +474,8 @@ fn note(seen: &mut Names, path: &Path, m: &Meta, hidden: bool) {
 }
 
 /// Whether a directory inside a class path is a tool's cache (kubectl keeps
-/// thousands of entries under `~/.kube/cache`): credentials are not kept in
-/// caches, and walking them would slow every spawn.
+/// thousands of entries under `~/.kube/cache`): walking it would slow every
+/// spawn. A login kept in a cache is an entry of its own in the class.
 fn cache(dir: &Path) -> bool {
     dir.file_name()
         .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("cache"))

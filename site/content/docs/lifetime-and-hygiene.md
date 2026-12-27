@@ -4,7 +4,7 @@ description = "How procage ends a sandboxed run, double-forked daemons included,
 weight = 90
 
 [extra]
-seo_title = "Kill a process and all its children: lifetime and hygiene · procage"
+seo_title = "Kill a process and all its children · procage"
 group = "Guides"
 +++
 

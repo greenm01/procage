@@ -6,7 +6,7 @@ status. The same text is in the repository and in the crate documentation.
 
 ## Release status
 
-This describes procage 0.17.0. The list below states what it does not
+This describes procage 0.17.1. The list below states what it does not
 contain; the catalog states the evidence for every escape class.
 
 Seatbelt is the macOS kernel sandbox. On Linux, Landlock controls files and
@@ -94,8 +94,8 @@ policy grants.
 
 ## Assets
 
-- Secrets: SSH, cloud and registry credentials, tokens in the environment,
-  the Keychain, browser profiles.
+- Secrets: SSH, cloud and registry credentials, AI tools' logins, tokens in
+  the environment, the Keychain, browser profiles.
 - Files outside the paths the policy grants.
 - The host session: the terminal, the parent shell, the graphical session.
 - Persistence locations: launch agents, cron, login items, shell startup

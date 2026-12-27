@@ -33,8 +33,8 @@ unprivileged user namespaces cannot protect them at all and says so;
 `agent_workspace` lets the command read and write the workspace (the
 policy's `workdir`, where its runs start; `policy.workspace` reads it), run
 the system's programs and nothing else: no network, no secrets of the user's
-home, no writes outside the workspace. Other presets: `minimal`, `agent_readonly`, `build` (adds TCP on
-loopback). `Policy.fromJSON` loads any policy in procage's
+home, no writes outside the workspace. Other presets: `minimal`,
+`agent_readonly`, `build` (adds TCP on loopback). `Policy.fromJSON` loads any policy in procage's
 [policy format](https://hupe1980.github.io/procage/docs/policies/).
 
 `policy.withProxy(["registry.npmjs.org"])` gives a policy whose network

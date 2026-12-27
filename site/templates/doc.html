@@ -13,7 +13,7 @@
       "inLanguage": "en",
       "proficiencyLevel": "Expert",
       "author": { "@type": "Person", "name": {{ config.extra.author | json_encode() | safe }} },
-      "about": { "@type": "SoftwareSourceCode", "name": "procage", "codeRepository": {{ config.extra.repo | json_encode() | safe }}, "programmingLanguage": "Rust" },
+      "about": { "@type": "SoftwareSourceCode", "name": "procage", "codeRepository": {{ config.extra.repo | json_encode() | safe }}, "programmingLanguage": ["Rust", "Python", "JavaScript"] },
       "isPartOf": { "@type": "WebSite", "name": "procage", "url": {{ get_url(path="/") | json_encode() | safe }} } },
     { "@type": "BreadcrumbList", "itemListElement": [
       { "@type": "ListItem", "position": 1, "name": "procage", "item": {{ get_url(path="/") | json_encode() | safe }} },

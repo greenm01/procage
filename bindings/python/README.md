@@ -145,8 +145,8 @@ done = await procage.run_async(policy, "pytest -q", shell=True, text=True)
 `run_async`, `Run.communicate_async` and `Run.wait_async` take the same
 arguments as their blocking twins; the waiting happens on worker threads,
 so many runs proceed at once. `async for chunk in run.stdout_async()` and
-`async for v in run.violation_stream()` stream. Cancelling the awaiting task ends the run:
-a cancelled tool call leaves no caged process behind.
+`async for v in run.violation_stream()` stream. Cancelling the awaiting task
+ends the run: a cancelled tool call leaves no caged process behind.
 
 ## Errors
 

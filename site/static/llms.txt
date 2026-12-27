@@ -9,7 +9,7 @@ Key facts:
 - Rust: `Cage::new(&presets::agent_readonly(&workspace))?.output(&mut cmd)?`. Python: `procage.run(procage.Policy.preset("agent_readonly", workspace=ws), ["make"])`. Node.js: `await run(Policy.preset("agent_readonly", { workspace }), ["make"])`. Shell: `procage run --preset agent_readonly --workspace . -- make`.
 - Presets: `minimal`, `agent_readonly`, `agent_workspace`, `build`. On Linux a writable workspace needs consent: `accept_spawn_snapshot` on tier T1, a waiver of `trust-handoff` on tier T2.
 - Linux tiers: T1 (user namespaces, Landlock, seccomp) and T2 (Landlock and seccomp, for example in Docker). procage picks the strongest the host allows.
-- Denied in every policy unless waived by name: credentials such as `~/.ssh`, git hooks, shell startup files, agent and editor configuration, launch agents, container engine sockets.
+- Denied in every policy unless waived by name: credentials (`~/.ssh`, `~/.aws`, the logins of Claude Code, Codex, opencode and Hugging Face), git hooks, shell startup files, agent and editor configuration, launch agents, container engine sockets.
 - Your code can approve hosts at run time on macOS and Linux, and file opens on Linux.
 - It is not a virtual machine: kernel bugs are out of scope. Windows and Intel Macs have no packages.
 

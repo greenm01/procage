@@ -6,11 +6,14 @@ All notable changes to procage are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-27
+
 ### Security
 
-- **Hugging Face's tokens and `~/.claude.json` are secrets**: a policy that
-  grants the home directory left `~/.cache/huggingface/token`, `stored_tokens`
-  and the keys Claude Code keeps for MCP servers readable.
+- **Hugging Face's tokens and `~/.claude.json` are secrets.** A policy that
+  reads the home directory left `~/.cache/huggingface/token`, `stored_tokens`
+  and the keys Claude Code keeps for MCP servers readable. A caged tool that
+  needs the Hugging Face login gets it in `HF_TOKEN`.
 
 ## [0.17.0] - 2026-12-27
 
@@ -1034,7 +1037,8 @@ shims). Every replacement is listed under Changed and Removed.
 
 Name reservation; no code.
 
-[Unreleased]: https://github.com/hupe1980/procage/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/hupe1980/procage/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/hupe1980/procage/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/hupe1980/procage/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/hupe1980/procage/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/hupe1980/procage/compare/v0.14.0...v0.15.0
