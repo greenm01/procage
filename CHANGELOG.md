@@ -6,6 +6,12 @@ All notable changes to procage are listed here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **Hugging Face's tokens and `~/.claude.json` are secrets**: a policy that
+  grants the home directory left `~/.cache/huggingface/token`, `stored_tokens`
+  and the keys Claude Code keeps for MCP servers readable.
+
 ## [0.17.0] - 2026-12-27
 
 **Security fixes for macOS and Linux: update.** Globs, refused files and

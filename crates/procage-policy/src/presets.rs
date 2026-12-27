@@ -110,8 +110,11 @@ use crate::policy::{
 pub const SECRETS_HOME: &[&str] = &[
     ".aws",
     ".azure",
+    ".cache/huggingface/stored_tokens",
+    ".cache/huggingface/token",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".claude.json",
     ".claude/.credentials.json",
     ".codex/auth.json",
     ".config/containers/auth.json",
@@ -325,8 +328,11 @@ pub const LINUX_HOMES: &[&str] = &["/home/*", "/root"];
 pub const SECRETS_HOME_LINUX: &[&str] = &[
     ".aws",
     ".azure",
+    ".cache/huggingface/stored_tokens",
+    ".cache/huggingface/token",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".claude.json",
     ".claude/.credentials.json",
     ".codex/auth.json",
     ".config/BraveSoftware",

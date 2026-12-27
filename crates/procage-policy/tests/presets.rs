@@ -68,7 +68,7 @@ fn presets_carry_their_tag_and_the_full_tier() {
 
 #[test]
 fn the_class_lists_are_pinned() {
-    assert_eq!(presets::SECRETS_HOME.len(), 32);
+    assert_eq!(presets::SECRETS_HOME.len(), 35);
     assert_eq!(presets::HANDOFF_ANYWHERE.len(), 76);
     assert_eq!(
         presets::HANDOFF_HOME,
@@ -171,8 +171,11 @@ fn the_linux_class_lists_are_pinned() {
         [
             ".aws",
             ".azure",
+            ".cache/huggingface/stored_tokens",
+            ".cache/huggingface/token",
             ".cargo/credentials",
             ".cargo/credentials.toml",
+            ".claude.json",
             ".claude/.credentials.json",
             ".codex/auth.json",
             ".config/BraveSoftware",
