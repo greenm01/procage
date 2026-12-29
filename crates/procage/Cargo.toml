@@ -104,6 +104,8 @@ procage-proxy = { workspace = true, optional = true }
 
 [features]
 default = ["proxy"]
+# Explicit ARM64 guest trials with the PureDarwin strict compiler linked by the caller.
+puredarwin-probe = []
 # Async spawn, wait, output and violation streams on a tokio runtime.
 tokio = ["dep:tokio", "dep:futures-core"]
 # The egress proxy a `Network::Proxy` policy's runs reach the network through.

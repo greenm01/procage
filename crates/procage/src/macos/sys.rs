@@ -12,6 +12,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(all(target_arch = "aarch64", feature = "puredarwin-probe"))]
+pub mod puredarwin;
+
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::OnceLock;

@@ -310,6 +310,14 @@ pub mod macos {
     pub use crate::backend::{CageExt, CageOptionsExt, PathRewrite, is_sandboxed};
 }
 
+/// Experimental direct child launch for the PureDarwin ARM64 development guest.
+#[cfg(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    feature = "puredarwin-probe"
+))]
+pub use backend::puredarwin;
+
 /// What only Linux has: the host probe ([`probe`](linux::probe())), the
 /// newest Landlock ABI the backend uses, and the options and cage methods
 /// of [`CageOptionsExt`](linux::CageOptionsExt) and

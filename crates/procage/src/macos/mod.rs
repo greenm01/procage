@@ -7,6 +7,8 @@ mod lifetime;
 mod profiles;
 mod spawn;
 mod store;
+#[cfg(all(target_arch = "aarch64", feature = "puredarwin-probe"))]
+pub use sys::puredarwin;
 mod sys;
 pub(crate) use sys::{open_terminal, set_window};
 mod violations;
