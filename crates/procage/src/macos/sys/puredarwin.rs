@@ -14,7 +14,9 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use procage_policy::{Base, Exec, LowerOptions, Plan, Policy, Target, lower};
+use procage_policy::{
+    Access, Base, Exec, FsRule, FsTarget, LowerOptions, Plan, Policy, Target, lower,
+};
 
 use super::{APPLY_CANARY, errno, fd_buffer, mark_fds, open_readonly, step_code, steps};
 
@@ -50,12 +52,19 @@ pub fn channel_profile() -> io::Result<String> {
     let mut policy = Policy::default();
     policy.base = Base::Runtime;
     policy.process.exec = Exec::Program;
+    let (profile, _) = lower_program(&policy, false)?;
+    Ok(profile)
+}
+
+type Parameters = Vec<(String, String)>;
+
+fn lower_program(policy: &Policy, files: bool) -> io::Result<(String, Parameters)> {
     let Plan::Seatbelt(plan) =
-        lower(&policy, Target::MacOs, &LowerOptions::default()).map_err(io::Error::other)?
+        lower(policy, Target::MacOs, &LowerOptions::default()).map_err(io::Error::other)?
     else {
         return Err(io::Error::other("expected a Seatbelt plan"));
     };
-    if !plan.params.is_empty()
+    if (!files && !plan.params.is_empty())
         || !plan.grants.is_empty()
         || !plan.waivers.is_empty()
         || !plan.degradations.is_empty()
@@ -63,19 +72,26 @@ pub fn channel_profile() -> io::Result<String> {
     {
         return Err(io::Error::other("unexpected channel policy requirements"));
     }
-    Ok(plan.profile)
+    Ok((plan.profile, plan.params))
 }
 
-fn compile(source: &CStr) -> io::Result<Vec<u8>> {
+fn compile(source: &CStr, params: &[(String, String)]) -> io::Result<Vec<u8>> {
+    let strings = params
+        .iter()
+        .flat_map(|(name, value)| [name, value])
+        .map(|value| CString::new(value.as_bytes()).map_err(io::Error::other))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut pointers: Vec<_> = strings.iter().map(|s| s.as_ptr()).collect();
+    pointers.push(std::ptr::null());
     let mut blob = std::ptr::null_mut();
     let mut size = 0;
     let mut error = std::ptr::null_mut();
-    // SAFETY: source is terminated, no parameters or imports are passed, and
+    // SAFETY: source and parameter pairs are terminated and live through compilation, and
     // all three output pointers refer to live, initialized local variables.
     let rc = unsafe {
         sbpl_compile_flags(
             source.as_ptr(),
-            std::ptr::null(),
+            pointers.as_ptr(),
             std::ptr::null(),
             STRICT,
             &raw mut blob,
@@ -178,12 +194,79 @@ fn bind_streams(command: &mut Command, streams: &[(&str, &UnixStream)]) -> io::R
 /// search. The caller must reap the child. Use only in a disposable guest
 /// with the matching PureDarwin kernel and statically linked SBPL compiler.
 pub fn spawn_program(path: &Path, streams: &[(&str, &UnixStream)]) -> io::Result<Child> {
+    spawn(path, streams, &[], channel_profile()?, &[])
+}
+
+/// A single process with one trusted input file and one private output
+/// directory on the case-sensitive guest filesystem. Callers own both paths
+/// and keep their ancestors stable until the child has exited. Supply only
+/// trusted, application-specific environment entries. The parent environment
+/// is cleared. The caller must reap the child.
+pub fn spawn_private_program(
+    path: &Path,
+    streams: &[(&str, &UnixStream)],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    policy: &Policy,
+) -> io::Result<Child> {
+    let [
+        FsRule {
+            access: Access::Read,
+            target: FsTarget::Literal(file),
+        },
+        FsRule {
+            access: Access::Write,
+            target: FsTarget::Subpath(dir),
+        },
+    ] = policy.fs.as_slice()
+    else {
+        return Err(io::Error::other(
+            "expected one input and one state directory",
+        ));
+    };
+    let mut exact = Policy::default();
+    exact.base = Base::Runtime;
+    exact.process.exec = Exec::Program;
+    exact.fs.clone_from(&policy.fs);
+    if &exact != policy || dir.is_root() {
+        return Err(io::Error::other("unsupported private program policy"));
+    }
+    let checked = |bytes: &[u8]| -> io::Result<std::path::PathBuf> {
+        let path = Path::new(std::str::from_utf8(bytes).map_err(io::Error::other)?);
+        let name = CString::new(bytes).map_err(io::Error::other)?;
+        if !bytes.is_ascii()
+            || super::case_sensitive(&name) != Some(true)
+            || path.canonicalize()?.as_os_str() != path.as_os_str()
+        {
+            return Err(io::Error::other(
+                "expected a canonical case-sensitive guest path",
+            ));
+        }
+        Ok(path.to_owned())
+    };
+    let file = checked(file.as_bytes())?;
+    let dir = checked(dir.as_bytes())?;
+    if !file.is_file() || !dir.is_dir() || file.starts_with(&dir) || path.starts_with(&dir) {
+        return Err(io::Error::other("invalid input or state directory"));
+    }
+    let (profile, params) = lower_program(policy, true)?;
+    spawn(path, streams, environment, profile, &params)
+}
+
+fn spawn(
+    path: &Path,
+    streams: &[(&str, &UnixStream)],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    source: String,
+    params: &[(String, String)],
+) -> io::Result<Child> {
     if !path.is_absolute() || !path.is_file() {
         return Err(io::Error::other("expected an absolute regular program"));
     }
     let mut command = Command::new(path);
     command
         .env_clear()
+        .envs(environment.iter().cloned())
+        .process_group(0)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
@@ -200,8 +283,8 @@ pub fn spawn_program(path: &Path, streams: &[(&str, &UnixStream)]) -> io::Result
         .open(&allowance.program)?;
     let keep = bind_streams(&mut command, streams)?;
     open_readonly(APPLY_CANARY).map_err(io::Error::from_raw_os_error)?;
-    let source = CString::new(channel_profile()?).map_err(io::Error::other)?;
-    let profile = compile(&source)?;
+    let source = CString::new(source).map_err(io::Error::other)?;
+    let profile = compile(&source, params)?;
     let mut buffer = fd_buffer();
     // SAFETY: after fork all allocations are complete. The callback only
     // marks descriptors, installs the profile and checks it with syscalls.
@@ -238,6 +321,27 @@ mod tests {
     fn channel_policy_has_a_program_rule() {
         let profile = channel_profile().unwrap();
         assert!(profile.contains(r#"(extension "procage.exec.program")"#));
+    }
+
+    #[test]
+    fn private_policy_rejects_missing_or_broader_rules_before_launch() {
+        use procage_policy::AbsPath;
+        let reason = |policy: &Policy| {
+            spawn_private_program(Path::new("/unused"), &[], &[], policy)
+                .unwrap_err()
+                .to_string()
+        };
+        let mut policy = Policy::default();
+        assert!(reason(&policy).contains("expected one input"));
+        policy.base = Base::Runtime;
+        policy.process.exec = Exec::Program;
+        let path = |name: &str| AbsPath::try_from(Path::new(name)).unwrap();
+        policy.fs.push(FsRule::file(Access::Read, path("/input")));
+        policy.fs.push(FsRule::tree(Access::Write, path("/")));
+        assert!(reason(&policy).contains("unsupported private program"));
+        policy.fs[1] = FsRule::tree(Access::Write, path("/state"));
+        policy.process.exec = Exec::default();
+        assert!(reason(&policy).contains("unsupported private program"));
     }
 
     #[test]
