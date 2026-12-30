@@ -178,7 +178,10 @@ fn bind_streams(command: &mut Command, streams: &[(&str, &UnixStream)]) -> io::R
             || keep.contains(&fd)
             || streams[..index].iter().any(|(k, _)| *k == key)
             || !key.ends_with("_FD")
-            || !key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            || key.starts_with(|c: char| c.is_ascii_digit())
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         {
             return Err(io::Error::other("invalid stream binding"));
         }
@@ -352,9 +355,11 @@ mod tests {
         assert!(bind(&[("A_FD", &a), ("A_FD", &b)]).is_err());
         assert!(bind(&[("A_FD", &a), ("B_FD", &a)]).is_err());
         assert!(bind(&[("PATH", &a)]).is_err());
+        assert!(bind(&[("9P_FD", &a)]).is_err());
+        assert!(bind(&[("SERVICE-9P_FD", &a)]).is_err());
         assert!(bind(&[("A=B_FD", &a)]).is_err());
         assert_eq!(
-            bind(&[("A_FD", &a), ("B_FD", &b)]).unwrap(),
+            bind(&[("A_FD", &a), ("SOPHIA_SERVICE_9P_FD", &b)]).unwrap(),
             [a.as_raw_fd(), b.as_raw_fd()]
         );
     }
