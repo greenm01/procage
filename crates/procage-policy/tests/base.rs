@@ -830,3 +830,34 @@ fn runtime_sysctls_name_no_host() {
         );
     }
 }
+
+#[cfg(feature = "puredarwin-probe")]
+#[test]
+fn pure_darwin_changes_only_the_program_filter_and_ioctl_number() {
+    let input = path("/input/procage.exec.program");
+    let state = path("/state/#x80017472");
+    for files in [None, Some((&input, &state))] {
+        let mut policy = Policy::default();
+        policy.base = Base::Runtime;
+        policy.process.exec = Exec::Program;
+        if files.is_some() {
+            policy.fs.push(FsRule::file(Access::Read, input.clone()));
+            policy.fs.push(FsRule::tree(Access::Write, state.clone()));
+        }
+        let Plan::Seatbelt(mut apple) =
+            lower(&policy, Target::MacOs, &LowerOptions::default()).unwrap()
+        else {
+            panic!("expected a Seatbelt plan");
+        };
+        let native = lower::puredarwin_program(files).unwrap();
+        let extension = r#"(extension "procage.exec.program")"#;
+        let ioctl = "(ioctl-command #x80017472)";
+        assert_eq!(apple.profile.matches(extension).count(), 1);
+        assert_eq!(apple.profile.matches(ioctl).count(), 1);
+        apple.profile = apple
+            .profile
+            .replace(extension, "(program-file)")
+            .replace(ioctl, "(ioctl-command 2147578994)");
+        assert_eq!(native, apple);
+    }
+}

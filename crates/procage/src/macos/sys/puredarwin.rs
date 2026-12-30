@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use procage_policy::{
-    Access, Base, Exec, FsRule, FsTarget, LowerOptions, Plan, Policy, Target, lower,
+    AbsPath, Access, Base, Exec, FsRule, FsTarget, Policy, lower::puredarwin_program,
 };
 
 use super::{APPLY_CANARY, errno, fd_buffer, mark_fds, open_readonly, step_code, steps};
@@ -49,22 +49,15 @@ unsafe extern "C" {
 
 /// The exact parameter-free channel policy, before native program binding.
 pub fn channel_profile() -> io::Result<String> {
-    let mut policy = Policy::default();
-    policy.base = Base::Runtime;
-    policy.process.exec = Exec::Program;
-    let (profile, _) = lower_program(&policy, false)?;
+    let (profile, _) = lower_program(None)?;
     Ok(profile)
 }
 
 type Parameters = Vec<(String, String)>;
 
-fn lower_program(policy: &Policy, files: bool) -> io::Result<(String, Parameters)> {
-    let Plan::Seatbelt(plan) =
-        lower(policy, Target::MacOs, &LowerOptions::default()).map_err(io::Error::other)?
-    else {
-        return Err(io::Error::other("expected a Seatbelt plan"));
-    };
-    if (!files && !plan.params.is_empty())
+fn lower_program(files: Option<(&AbsPath, &AbsPath)>) -> io::Result<(String, Parameters)> {
+    let plan = puredarwin_program(files).map_err(io::Error::other)?;
+    if (files.is_none() && !plan.params.is_empty())
         || !plan.grants.is_empty()
         || !plan.waivers.is_empty()
         || !plan.degradations.is_empty()
@@ -246,12 +239,13 @@ pub fn spawn_private_program(
         }
         Ok(path.to_owned())
     };
+    let (input, state) = (file, dir);
     let file = checked(file.as_bytes())?;
     let dir = checked(dir.as_bytes())?;
     if !file.is_file() || !dir.is_dir() || file.starts_with(&dir) || path.starts_with(&dir) {
         return Err(io::Error::other("invalid input or state directory"));
     }
-    let (profile, params) = lower_program(policy, true)?;
+    let (profile, params) = lower_program(Some((input, state)))?;
     spawn(path, streams, environment, profile, &params)
 }
 
@@ -323,12 +317,15 @@ mod tests {
     #[test]
     fn channel_policy_has_a_program_rule() {
         let profile = channel_profile().unwrap();
-        assert!(profile.contains(r#"(extension "procage.exec.program")"#));
+        assert_eq!(profile.matches("(program-file)").count(), 1);
+        assert!(profile.contains("(deny file-ioctl (ioctl-command 2147578994))"));
+        assert!(!profile.contains(procage_policy::PROGRAM_EXTENSION_CLASS));
+        let strict = compile(&CString::new(profile).unwrap(), &[]).unwrap();
+        assert!(!strict.is_empty());
     }
 
     #[test]
     fn private_policy_rejects_missing_or_broader_rules_before_launch() {
-        use procage_policy::AbsPath;
         let reason = |policy: &Policy| {
             spawn_private_program(Path::new("/unused"), &[], &[], policy)
                 .unwrap_err()

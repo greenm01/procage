@@ -730,6 +730,31 @@ impl Plan {
     }
 }
 
+/// Render the development guest's single-program runtime policy. The optional
+/// pair grants one readable input and one writable state directory. The
+/// launcher checks path identity and must bind the executable at installation.
+#[cfg(feature = "puredarwin-probe")]
+pub fn puredarwin_program(
+    files: Option<(&crate::AbsPath, &crate::AbsPath)>,
+) -> Result<SeatbeltPlan, LowerError> {
+    use crate::{Base, FsRule};
+    let mut policy = Policy {
+        base: Base::Runtime,
+        ..Policy::default()
+    };
+    policy.process.exec = Exec::Program;
+    if let Some((input, state)) = files {
+        policy.fs.push(FsRule::file(Access::Read, input.clone()));
+        policy.fs.push(FsRule::tree(Access::Write, state.clone()));
+    }
+    policy.validate().map_err(LowerError::Invalid)?;
+    macos::lower(
+        &policy,
+        &LowerOptions::default(),
+        crate::sbpl::Dialect::PureDarwin,
+    )
+}
+
 /// Lowers `policy` for `target`.
 ///
 /// Returns the plan, or why there is none: an invalid policy, a refused
@@ -739,7 +764,9 @@ impl Plan {
 pub fn lower(policy: &Policy, target: Target, options: &LowerOptions) -> Result<Plan, LowerError> {
     policy.validate().map_err(LowerError::Invalid)?;
     match target {
-        Target::MacOs => macos::lower(policy, options).map(Plan::Seatbelt),
+        Target::MacOs => {
+            macos::lower(policy, options, crate::sbpl::Dialect::Seatbelt).map(Plan::Seatbelt)
+        }
         Target::Linux { tier, landlock_abi } => {
             let min = tier.min_landlock_abi();
             if landlock_abi < min {

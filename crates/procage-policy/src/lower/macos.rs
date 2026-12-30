@@ -988,7 +988,11 @@ pub(crate) fn emit(policy: &Policy, options: &LowerOptions) -> Result<Emitted, L
     })
 }
 
-pub(super) fn lower(policy: &Policy, options: &LowerOptions) -> Result<SeatbeltPlan, LowerError> {
+pub(super) fn lower(
+    policy: &Policy,
+    options: &LowerOptions,
+    dialect: sbpl::Dialect,
+) -> Result<SeatbeltPlan, LowerError> {
     let Emitted {
         blocks: [quiet, allow, within, hard, marker, canary],
         grants,
@@ -1031,7 +1035,7 @@ pub(super) fn lower(policy: &Policy, options: &LowerOptions) -> Result<SeatbeltP
     // Every value was checked by `push` or comes from a validated name, so
     // rendering cannot fail; a failure here is still reported, never ignored.
     let marker = options.violations.then_some(super::RUN_MARKER);
-    let rendered = sbpl::write_profile(marker, &rules).map_err(|e| {
+    let rendered = sbpl::write_dialect(marker, &rules, dialect).map_err(|e| {
         LowerError::Gaps(vec![super::CapabilityGap {
             construct: Construct::Hygiene,
             target: Target::MacOs,

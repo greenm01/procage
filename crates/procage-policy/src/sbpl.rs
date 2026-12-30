@@ -343,9 +343,18 @@ impl Rule {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    #[default]
+    Seatbelt,
+    #[cfg(feature = "puredarwin-probe")]
+    PureDarwin,
+}
+
 /// Parameters generated for values longer than [`INLINE_LIMIT`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Params {
+    dialect: Dialect,
     entries: Vec<(String, String)>,
 }
 
@@ -399,6 +408,12 @@ fn render_filter(filter: &Filter, params: &mut Params) -> Result<String, EscapeE
             out.push(')');
             out
         }
+        #[cfg(feature = "puredarwin-probe")]
+        Filter::Extension(s)
+            if params.dialect == Dialect::PureDarwin && s == crate::PROGRAM_EXTENSION_CLASS =>
+        {
+            "(program-file)".to_string()
+        }
         Filter::Extension(s) => format!("(extension {})", string_value(s.as_bytes(), params)?),
         Filter::GlobalName(s) => format!("(global-name {})", string_value(s.as_bytes(), params)?),
         Filter::GlobalNamePrefix(s) => format!(
@@ -437,6 +452,10 @@ fn render_filter(filter: &Filter, params: &mut Params) -> Result<String, EscapeE
             out
         }
         Filter::FileMode(mode) => format!("(file-mode #o{mode:o})"),
+        #[cfg(feature = "puredarwin-probe")]
+        Filter::IoctlCommand(command) if params.dialect == Dialect::PureDarwin => {
+            format!("(ioctl-command {command})")
+        }
         Filter::IoctlCommand(command) => format!("(ioctl-command #x{command:x})"),
         Filter::IpcPosixName(s) => {
             format!("(ipc-posix-name {})", string_value(s.as_bytes(), params)?)
@@ -503,7 +522,18 @@ pub struct Rendered {
 /// is reported with the run's marker: the default's message is the marker,
 /// and a deny rule with a reason appends its code (see [`DenyReason`]).
 pub fn write_profile(marker: Option<&str>, rules: &[Rule]) -> Result<Rendered, EscapeError> {
-    let mut params = Params::default();
+    write_dialect(marker, rules, Dialect::Seatbelt)
+}
+
+pub(crate) fn write_dialect(
+    marker: Option<&str>,
+    rules: &[Rule],
+    dialect: Dialect,
+) -> Result<Rendered, EscapeError> {
+    let mut params = Params {
+        dialect,
+        ..Params::default()
+    };
     let mut text = String::from("(version 1)\n");
     match marker {
         Some(marker) => {
